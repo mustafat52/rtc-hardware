@@ -1083,6 +1083,92 @@ export function dayClosingText(state: State, date: string): string {
   ].join('\n');
 }
 
+// ---------- simple mobile home ----------
+
+export interface HomeSummary {
+  salesToday: number;
+  billsToday: number;
+  /** Owner only — null for employees so profit/dues never reach their screen. */
+  netProfitToday: number | null;
+  lowStockCount: number;
+  receivable: number | null;
+  payable: number | null;
+}
+
+/** The few numbers the mobile home shows. Detail lives in Reports/lists. */
+export function homeSummary(state: State, date: string, isOwner: boolean): HomeSummary {
+  const sales = state.sales.filter((x) => x.status === 'active' && x.date === date);
+  return {
+    salesToday: round2(sales.reduce((a, x) => a + x.total, 0)),
+    billsToday: sales.length,
+    netProfitToday: isOwner ? profitLoss(state, date, date).netProfit : null,
+    lowStockCount: state.products.filter((x) => !x.archived && x.stock <= x.lowStockQty).length,
+    receivable: isOwner
+      ? round2(state.sales.filter((x) => x.status === 'active').reduce((a, x) => a + billDue(state, x), 0))
+      : null,
+    payable: isOwner
+      ? round2(state.purchases.filter((x) => x.status === 'active').reduce((a, x) => a + billDue(state, x), 0))
+      : null,
+  };
+}
+
+export interface HomeActivityItem {
+  kind: 'sale' | 'purchase' | 'expense';
+  id: string;
+  date: string;
+  title: string;
+  sub: string;
+  amount: number;
+  view: string;
+  param?: string;
+}
+
+/**
+ * Latest shop activity for the mobile home: today's entries if any,
+ * otherwise the most recent ones (labelled "Recent activity").
+ * Employees only ever get sales — no purchases/expenses amounts.
+ */
+export function recentActivity(
+  state: State,
+  date: string,
+  isOwner: boolean,
+  limit = 4,
+): { isToday: boolean; items: HomeActivityItem[] } {
+  const tagged: (HomeActivityItem & { seq: number })[] = [];
+  state.sales.forEach((x, i) => {
+    if (x.status !== 'active') return;
+    tagged.push({
+      kind: 'sale', id: x.id, date: x.date, seq: i,
+      title: `Sale ${x.billNo}`, sub: x.customerName, amount: x.total,
+      view: 'sale', param: x.id,
+    });
+  });
+  if (isOwner) {
+    state.purchases.forEach((x, i) => {
+      if (x.status !== 'active') return;
+      tagged.push({
+        kind: 'purchase', id: x.id, date: x.date, seq: 10000 + i,
+        title: `Purchase · ${x.supplierName}`, sub: `Bill ${x.billNo}`, amount: x.total,
+        view: 'purchase', param: x.id,
+      });
+    });
+    state.expenses.forEach((x, i) => {
+      tagged.push({
+        kind: 'expense', id: x.id, date: x.date, seq: 20000 + i,
+        title: `Expense · ${x.category}`, sub: x.note || x.paymentMode, amount: x.amount,
+        view: 'expenses',
+      });
+    });
+  }
+  const sorted = tagged.sort((a, b) => b.date.localeCompare(a.date) || b.seq - a.seq);
+  const todays = sorted.filter((x) => x.date === date);
+  const chosen = todays.length > 0 ? todays : sorted;
+  return {
+    isToday: todays.length > 0,
+    items: chosen.slice(0, limit).map(({ seq, ...item }) => item),
+  };
+}
+
 export interface SetupStep { key: string; label: string; done: boolean; view: string }
 
 export function setupChecklist(state: State): SetupStep[] {

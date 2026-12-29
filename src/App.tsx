@@ -17,8 +17,10 @@ import {
   discountAmount,
   dueReminderText,
   fastMovingProducts,
+  homeSummary,
   lastSupplierForProduct,
   normalizeState,
+  recentActivity,
   recentCustomers,
   reorderListText,
   setupChecklist,
@@ -265,6 +267,21 @@ function CountUp({ value, money = false }: { value: number; money?: boolean }) {
     return () => cancelAnimationFrame(raf);
   }, [value]);
   return <>{money ? fmtMoney(display) : Math.round(display).toLocaleString('en-IN')}</>;
+}
+
+/** Simple glanceable home below desktop width; rich dashboard at >=1024px. */
+function useSimpleHome(): boolean {
+  const [simple, setSimple] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia('(max-width: 1023px)').matches,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const onChange = (e: MediaQueryListEvent) => setSimple(e.matches);
+    mq.addEventListener('change', onChange);
+    setSimple(mq.matches);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  return simple;
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -690,7 +707,7 @@ function CurrentView({
   switch (view.name) {
     case 'dashboard': return <Dashboard ctx={ctx} installAvailable={installAvailable} onInstall={onInstall} />;
     case 'more': return <More ctx={ctx} installAvailable={installAvailable} onInstall={onInstall} />;
-    case 'products': return <Products ctx={ctx} />;
+    case 'products': return <Products ctx={ctx} initialLowOnly={!!view.data?.lowOnly} initialAdd={!!view.data?.add} />;
     case 'product': return <ProductDetail ctx={ctx} id={view.param || ''} />;
     case 'purchases': return <Purchases ctx={ctx} />;
     case 'purchase-new': return <PurchaseNew ctx={ctx} prefill={view.data} />;
@@ -698,7 +715,7 @@ function CurrentView({
     case 'sales': return <Sales ctx={ctx} />;
     case 'sale-new': return <SaleNew ctx={ctx} prefill={view.data} />;
     case 'sale': return <SaleDetail ctx={ctx} id={view.param || ''} />;
-    case 'expenses': return <Expenses ctx={ctx} />;
+    case 'expenses': return <Expenses ctx={ctx} initialAdd={!!view.data?.add} />;
     case 'customers': return <Parties ctx={ctx} type="customer" />;
     case 'customer': return <PartyDetail ctx={ctx} type="customer" id={view.param || ''} />;
     case 'suppliers': return <Parties ctx={ctx} type="supplier" />;
@@ -804,6 +821,7 @@ function Dashboard({
   ctx: Ctx; installAvailable?: boolean; onInstall?: () => void;
 }) {
   const { state, isOwner, go, setState, toast, user } = ctx;
+  const simpleHome = useSimpleHome();
   const today = todayStr();
   const [chartSel, setChartSel] = useState<string | null>(null);
   const todaySales = state.sales.filter((x) => x.status === 'active' && x.date === today);
@@ -884,6 +902,173 @@ function Dashboard({
     if (await copyText(dayClosingText(state, today))) toast('Day closing summary copied');
     else toast('Could not copy summary', 'error');
   };
+
+  // ----- Simple mobile/tablet home: one glance, detail one tap deeper -----
+  if (simpleHome) {
+    const summary = homeSummary(state, today, isOwner);
+    const activity = recentActivity(state, today, isOwner, 4);
+    const shortDate = new Date(today + 'T00:00:00').toLocaleDateString('en-IN', {
+      weekday: 'short', day: 'numeric', month: 'short',
+    });
+    const profit = summary.netProfitToday;
+    const heroSentence = summary.billsToday === 0
+      ? 'No sales yet today — tap Sale to make your first bill.'
+      : isOwner && profit !== null
+        ? null // rendered below with coloured profit/loss
+        : `${summary.billsToday} bill${summary.billsToday === 1 ? '' : 's'} made today.`;
+
+    type Attention = { key: string; icon: string; text: string; onTap: () => void; onDismiss?: () => void };
+    const attention: Attention[] = [];
+    if (summary.lowStockCount > 0) {
+      attention.push({
+        key: 'low', icon: '⚠',
+        text: `${summary.lowStockCount} item${summary.lowStockCount === 1 ? '' : 's'} running low — order soon`,
+        onTap: () => go('products', undefined, { lowOnly: true }),
+      });
+    }
+    if (isOwner && summary.receivable !== null && summary.receivable > 0) {
+      attention.push({
+        key: 'receivable', icon: '◉',
+        text: `Customers owe you ${fmtMoney(summary.receivable)}`,
+        onTap: () => go('customers'),
+      });
+    }
+    if (isOwner && summary.payable !== null && summary.payable > 0) {
+      attention.push({
+        key: 'payable', icon: '◎',
+        text: `You owe suppliers ${fmtMoney(summary.payable)}`,
+        onTap: () => go('suppliers'),
+      });
+    }
+    // Setup / backup / install only as one slim row, and only when the
+    // real attention list is short — home must stay calm.
+    if (attention.length < 3 && showSetup) {
+      const nextStep = steps.find((x) => !x.done);
+      attention.push({
+        key: 'setup', icon: '⚙',
+        text: `Finish setting up your shop — ${stepsDone} of ${steps.length} done`,
+        onTap: () => go(nextStep ? nextStep.view : 'settings'),
+        onDismiss: dismissSetup,
+      });
+    } else if (attention.length < 3 && showBackupNudge) {
+      attention.push({
+        key: 'backup', icon: '⤓',
+        text: 'Take a backup of your shop data',
+        onTap: () => go('settings'),
+        onDismiss: dismissBackupNudge,
+      });
+    } else if (attention.length < 3 && installAvailable && onInstall) {
+      attention.push({
+        key: 'install', icon: '⤓',
+        text: 'Install this app on your phone',
+        onTap: onInstall,
+      });
+    }
+
+    const actions = isOwner
+      ? [
+          { label: 'Sale', icon: '🧾', primary: true, onTap: () => go('sale-new') },
+          { label: 'Purchase', icon: '⇥', primary: false, onTap: () => go('purchase-new') },
+          { label: 'Expense', icon: '✎', primary: false, onTap: () => go('expenses', undefined, { add: true }) },
+          { label: 'Product', icon: '▦', primary: false, onTap: () => go('products', undefined, { add: true }) },
+        ]
+      : [
+          { label: 'Sale', icon: '🧾', primary: true, onTap: () => go('sale-new') },
+          { label: 'Purchase', icon: '⇥', primary: false, onTap: () => go('purchase-new') },
+          { label: 'Expense', icon: '✎', primary: false, onTap: () => go('expenses', undefined, { add: true }) },
+          { label: 'Stock', icon: '▦', primary: false, onTap: () => go('products') },
+        ];
+
+    return (
+      <div className="simple-home">
+        <p className="simple-greeting">{greeting} · {shortDate}</p>
+
+        <section className="simple-hero" aria-label="Today's sales">
+          <div className="simple-hero-label">Today's sales</div>
+          <div className="simple-hero-amount"><CountUp value={summary.salesToday} money /></div>
+          {heroSentence ? (
+            <p className="simple-hero-sentence">{heroSentence}</p>
+          ) : (
+            <p className="simple-hero-sentence">
+              {summary.billsToday} bill{summary.billsToday === 1 ? '' : 's'} ·{' '}
+              {profit !== null && profit >= 0 ? (
+                <span className="pos">Profit {fmtMoney(profit)} after expenses</span>
+              ) : (
+                <span className="neg">Loss {fmtMoney(Math.abs(profit ?? 0))} today</span>
+              )}
+            </p>
+          )}
+        </section>
+
+        <div className="simple-actions">
+          {actions.map((a) => (
+            <button key={a.label} className={a.primary ? 'primary' : ''} onClick={a.onTap}>
+              <span className="sa-ico" aria-hidden="true">{a.icon}</span>
+              {a.label}
+            </button>
+          ))}
+        </div>
+
+        <h2 className="simple-section-title">Needs your attention</h2>
+        <div className="card simple-list">
+          {attention.length === 0 ? (
+            <div className="simple-row calm">
+              <span className="simple-row-ico ok" aria-hidden="true">✓</span>
+              <span>All good — nothing needs attention</span>
+            </div>
+          ) : (
+            attention.map((row) => (
+              <div key={row.key} className="simple-row-wrap">
+                <button className="simple-row" onClick={row.onTap}>
+                  <span className="simple-row-ico" aria-hidden="true">{row.icon}</span>
+                  <span className="simple-row-text">{row.text}</span>
+                  <span className="simple-row-arrow" aria-hidden="true">›</span>
+                </button>
+                {row.onDismiss && (
+                  <button className="simple-row-dismiss" onClick={row.onDismiss} aria-label="Dismiss">✕</button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="simple-section-head">
+          <h2 className="simple-section-title">{activity.isToday ? "Today's activity" : 'Recent activity'}</h2>
+          <button className="back-link" onClick={() => go('sales')}>See all</button>
+        </div>
+        <div className="card simple-list">
+          {activity.items.length === 0 ? (
+            <div className="simple-row calm">
+              <span className="simple-row-text muted">Nothing yet. Your sales will appear here.</span>
+            </div>
+          ) : (
+            activity.items.map((item) => (
+              <button key={`${item.kind}-${item.id}`} className="simple-row" onClick={() => go(item.view, item.param)}>
+                <span className="simple-row-ico" aria-hidden="true">
+                  {item.kind === 'sale' ? '🧾' : item.kind === 'purchase' ? '⇥' : '✎'}
+                </span>
+                <span className="simple-row-text">
+                  {item.title}
+                  <span className="simple-row-sub">
+                    {activity.isToday ? item.sub : `${fmtDate(item.date)}${item.sub ? ` · ${item.sub}` : ''}`}
+                  </span>
+                </span>
+                <span className="simple-row-amount">{fmtMoney(item.amount)}</span>
+              </button>
+            ))
+          )}
+        </div>
+
+        {isOwner && (
+          <button className="btn secondary simple-report-btn" onClick={() => go('reports')}>
+            See full report
+            <span aria-hidden="true">›</span>
+          </button>
+        )}
+      </div>
+    );
+  }
+
 
   return (
     <div>
@@ -1297,12 +1482,12 @@ function ProductFormModal({
   );
 }
 
-function Products({ ctx }: { ctx: Ctx }) {
+function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ctx; initialLowOnly?: boolean; initialAdd?: boolean }) {
   const { state, isOwner, go, toast } = ctx;
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
-  const [lowOnly, setLowOnly] = useState(false);
-  const [showForm, setShowForm] = useState(false);
+  const [lowOnly, setLowOnly] = useState(initialLowOnly);
+  const [showForm, setShowForm] = useState(initialAdd);
 
   const categories = ['All', ...new Set(state.products.filter((p) => !p.archived).map((p) => p.category))];
   const products = state.products
@@ -2795,11 +2980,11 @@ function ExpenseFormModal({ ctx, expenseId, onClose }: { ctx: Ctx; expenseId?: s
   );
 }
 
-function Expenses({ ctx }: { ctx: Ctx }) {
+function Expenses({ ctx, initialAdd = false }: { ctx: Ctx; initialAdd?: boolean }) {
   const { state, isOwner, setState, toast, confirm } = ctx;
   const [month, setMonth] = useState(todayStr().slice(0, 7));
   const [category, setCategory] = useState('All');
-  const [showForm, setShowForm] = useState(false);
+  const [showForm, setShowForm] = useState(initialAdd);
   const [editId, setEditId] = useState<string | null>(null);
 
   const categories = ['All', ...new Set(state.expenses.map((e) => e.category))];
@@ -3097,7 +3282,19 @@ function Reports({ ctx }: { ctx: Ctx }) {
 
   const pl = useMemo(() => profitLoss(state, range.from, range.to), [state, range]);
   const isProfit = pl.netProfit >= 0;
+  const margin = pl.salesTotal > 0 ? Math.round((pl.grossProfit / pl.salesTotal) * 100) : 0;
   const closing = useMemo(() => dayClosing(state, today), [state, today]);
+  const [chartSel, setChartSel] = useState<string | null>(null);
+  const last7 = Array.from({ length: 7 }, (_, i) => {
+    const date = daysAgoStr(6 - i);
+    const total = state.sales
+      .filter((x) => x.status === 'active' && x.date === date)
+      .reduce((a, x) => a + x.total, 0);
+    const label = new Date(date + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short' });
+    return { date, total: round2(total), label, isToday: i === 6 };
+  });
+  const maxBar = Math.max(...last7.map((d) => d.total), 1);
+  const selDay = last7.find((d) => d.date === chartSel) || last7[6];
 
   const exportCsv = (kind: 'sales' | 'purchases' | 'expenses' | 'stock') => {
     if (kind === 'sales') {
@@ -3179,7 +3376,7 @@ function Reports({ ctx }: { ctx: Ctx }) {
         <div className="stat">
           <div className="label">Gross Profit</div>
           <div className={`value ${pl.grossProfit >= 0 ? 'pos' : 'neg'}`}>{fmtMoney(pl.grossProfit)}</div>
-          <div className="note">Sales − cost of goods ({fmtMoney(pl.cogs)})</div>
+          <div className="note">Sales − cost of goods ({fmtMoney(pl.cogs)}) · {margin}% margin</div>
         </div>
         <div className="stat">
           <div className="label">Total Expenses</div>
@@ -3203,6 +3400,30 @@ function Reports({ ctx }: { ctx: Ctx }) {
           <div className="label">Stock Value</div>
           <div className="value">{fmtMoney(pl.stockValue)}</div>
           <div className="note">At average purchase price</div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-head-row">
+          <h2>Sales — Last 7 Days</h2>
+          <span className="muted small">{selDay.isToday ? 'Today' : fmtDate(selDay.date)}: <strong>{fmtMoney(selDay.total)}</strong></span>
+        </div>
+        <div className="chart">
+          {last7.map((d) => (
+            <button
+              type="button" className={`bar-col${chartSel === d.date ? ' selected' : ''}`} key={d.date}
+              onClick={() => setChartSel(d.date)}
+              title={`${fmtDate(d.date)}: ${fmtMoney(d.total)}`}
+              aria-label={`${fmtDate(d.date)} sales ${fmtMoney(d.total)}`}
+            >
+              <span className="bar-value">{d.total > 0 ? fmtMoney(d.total) : ''}</span>
+              <span
+                className={`bar${d.isToday ? ' today' : ''}`}
+                style={{ height: `${Math.max((d.total / maxBar) * 100, 2)}%` }}
+              />
+              <span className="bar-label">{d.isToday ? 'Today' : d.label}</span>
+            </button>
+          ))}
         </div>
       </div>
 

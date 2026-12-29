@@ -755,3 +755,67 @@ button.list-row:hover { background: #faf8f1; }
 @media (max-width: 560px) {
   .hide-mobile { display: none; }
 }
+
+/* ================= simple mobile home =================
+   One glance: one big number, one plain sentence, what needs attention.
+   Detail lives one tap deeper in Reports / lists. Desktop keeps rich dashboard. */
+.simple-home { max-width: 640px; margin: 0 auto; }
+.simple-greeting { margin: 2px 2px 12px; color: var(--muted); font-size: 14px; font-weight: 600; }
+.simple-hero {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+  padding: 20px; box-shadow: 0 1px 2px rgba(40,45,35,.05), 0 6px 18px rgba(40,45,35,.05);
+}
+.simple-hero-label { color: var(--muted); font-size: 13.5px; font-weight: 650; }
+.simple-hero-amount {
+  font-size: 42px; line-height: 1.1; font-weight: 800; letter-spacing: -.5px;
+  margin-top: 4px; font-variant-numeric: tabular-nums;
+}
+.simple-hero-sentence { margin: 8px 0 0; font-size: 15.5px; color: #3c4541; }
+.simple-hero-sentence .pos, .simple-hero-sentence .neg { font-weight: 700; }
+.simple-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 14px; }
+.simple-actions button {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+  padding: 11px 4px 10px; min-height: 66px; font-weight: 650; font-size: 13.5px; color: var(--ink);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
+  box-shadow: 0 1px 2px rgba(40,45,35,.05);
+  transition: transform .12s ease, border-color .15s ease, background .15s ease;
+}
+.simple-actions button:active { transform: scale(.96); }
+.simple-actions button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.simple-actions .sa-ico { font-size: 21px; line-height: 1; }
+.simple-section-title { font-size: 15.5px; margin: 22px 2px 9px; }
+.simple-section-head { display: flex; align-items: baseline; justify-content: space-between; }
+.simple-section-head .back-link { margin: 0; font-size: 14px; padding: 6px 2px; }
+.simple-list { padding: 2px 16px; margin-bottom: 0; border-radius: 16px; }
+.simple-row-wrap { display: flex; align-items: center; }
+.simple-row-wrap .simple-row { flex: 1; min-width: 0; }
+.simple-row {
+  display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;
+  background: none; border: 0; border-bottom: 1px solid #eee9da;
+  padding: 13px 0; min-height: 56px; font-size: 15px; color: var(--ink);
+}
+.simple-list > .simple-row:last-child,
+.simple-list > .simple-row-wrap:last-child .simple-row { border-bottom: 0; }
+button.simple-row:active { background: #faf8f1; }
+.simple-row-ico {
+  width: 34px; height: 34px; border-radius: 50%; flex: 0 0 34px;
+  background: var(--amber-soft); color: var(--amber);
+  display: inline-flex; align-items: center; justify-content: center; font-size: 16px;
+}
+.simple-row-ico.ok { background: var(--green-soft); color: var(--green); font-weight: 800; }
+.simple-row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.simple-row-sub { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.simple-row-arrow { color: var(--muted); font-size: 22px; line-height: 1; }
+.simple-row-amount { font-weight: 750; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.simple-row-dismiss {
+  background: none; border: 0; color: var(--muted); font-size: 15px;
+  padding: 10px 2px 10px 10px; min-height: 44px;
+}
+.simple-row.calm { color: #3c4541; }
+.simple-report-btn {
+  width: 100%; margin-top: 18px; min-height: 52px; font-size: 15.5px; border-radius: 14px;
+}
+@media (max-width: 380px) {
+  .simple-hero-amount { font-size: 37px; }
+  .simple-actions button { font-size: 12.5px; }
+}

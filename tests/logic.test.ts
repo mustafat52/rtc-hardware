@@ -195,6 +195,8 @@ import {
   billShareText,
   dayClosing,
   discountAmount,
+  homeSummary,
+  recentActivity,
   normalizePhone,
   normalizeState,
   reorderListText,
@@ -325,5 +327,50 @@ describe('polish pass: migration + setup checklist', () => {
     expect(seeded.find((x) => x.key === 'product')?.done).toBe(true);
     expect(seeded.find((x) => x.key === 'sale')?.done).toBe(true);
     expect(seeded.find((x) => x.key === 'shop')?.done).toBe(false); // placeholder name
+  });
+});
+
+describe('simple mobile home', () => {
+  it('home summary ties to seed today figures; employee gets no profit or dues', () => {
+    const s = seedState();
+    const owner = homeSummary(s, todayStr(), true);
+    expect(owner.salesToday).toBe(12700);
+    expect(owner.billsToday).toBeGreaterThan(0);
+    expect(owner.netProfitToday).toBe(profitLoss(s, todayStr(), todayStr()).netProfit);
+    expect(owner.lowStockCount).toBe(2);
+    expect(owner.receivable).toBeGreaterThan(0);
+    expect(owner.payable).toBeGreaterThan(0);
+
+    const employee = homeSummary(s, todayStr(), false);
+    expect(employee.salesToday).toBe(12700);
+    expect(employee.netProfitToday).toBeNull();
+    expect(employee.receivable).toBeNull();
+    expect(employee.payable).toBeNull();
+    expect(employee.lowStockCount).toBe(2);
+  });
+
+  it("activity shows today's entries for owner, sales only for employee", () => {
+    const s = seedState();
+    const owner = recentActivity(s, todayStr(), true);
+    expect(owner.isToday).toBe(true);
+    expect(owner.items.length).toBeLessThanOrEqual(4);
+    expect(owner.items.every((x) => x.date === todayStr())).toBe(true);
+    expect(owner.items.some((x) => x.kind === 'sale')).toBe(true);
+
+    const employee = recentActivity(s, todayStr(), false);
+    expect(employee.items.every((x) => x.kind === 'sale')).toBe(true);
+  });
+
+  it('activity falls back to most recent when nothing happened today', () => {
+    const { s, pid } = baseWithProduct();
+    const state = addSale(s, {
+      customerName: '', customerPhone: '', date: '2020-01-02',
+      items: [{ productId: pid, qty: 1, rate: 500 }],
+      discount: 0, paid: 500, paymentMode: 'Cash', createdBy: 'owner',
+    }).state;
+    const act = recentActivity(state, todayStr(), true);
+    expect(act.isToday).toBe(false);
+    expect(act.items[0].title).toContain('Sale INV-');
+    expect(act.items[0].date).toBe('2020-01-02');
   });
 });

@@ -69,7 +69,8 @@ adds the extras that win clients:
   formatted bill to the customer's number (or Copy Bill Text). Customer
   page has a one-tap **due reminder** on WhatsApp. Low-stock **reorder
   list** can be copied/shared in one tap.
-- **Day Closing (owner)** — dashboard + reports: today's sales, collection
+- **Day Closing (owner)** — in Profit & Loss (and on the desktop
+  dashboard): today's sales, collection
   split Cash/UPI/Card/Bank, expenses, purchases paid, **net cash
   movement**, with a copyable summary to send yourself at night.
 - **Low-stock one-tap purchase** — "Purchase" button on low-stock items
@@ -78,25 +79,43 @@ adds the extras that win clients:
 - **Thermal receipts** — print bills as A4 invoice, **80mm** or **58mm**
   receipt; the choice is remembered (Settings → Bill print size).
 - **First-run setup checklist** — after clearing demo data, the owner
-  dashboard guides setup (shop name, password, first product/purchase/
-  sale, employee login) with a progress ring.
+  home guides setup (shop name, password, first product/purchase/
+  sale, employee login); on desktop it shows as a progress-ring card, on
+  mobile as one slim "Needs your attention" row.
 - **Global search** — Search button (or Ctrl+K / `/` on desktop): find any
   product, customer, supplier or bill and jump straight to it.
 - **Repeat bill / repeat purchase** — one tap recreates a past bill with
   today's date.
 - **Offline indicator** + polished install banner; **backup reminder**
-  (Settings shows last backup date; gentle dashboard nudge if stale).
+  (Settings shows last backup date; gentle home nudge if stale).
+- **Simple mobile home** — the phone home answers one question at a
+  glance: *"How is my shop today?"* One big number (today's sales), one
+  plain sentence ("2 bills · Profit ₹2,853 after expenses"), four compact
+  action buttons, a short "Needs your attention" list in plain words
+  ("2 items running low — order soon", "Customers owe you ₹62,352"), and
+  today's activity. Everything else — purchases/expenses today, stock
+  value, margin %, collection split, day closing, 7-day chart — moved one
+  tap deeper into **See full report** (Profit & Loss), so nothing is lost.
+  The desktop dashboard keeps the full rich view.
 
 Existing device data from the first draft loads unchanged — new settings
 (print size, backup date, checklist) simply get sensible defaults.
 
 ## What it does
 
-- **Dashboard** — greeting, today's sales / purchases / expenses, net profit
-  today with margin % (owner), stock value, customer & supplier dues
-  (tap through), low-stock list with one-tap Purchase, **Day Closing** card,
-  last-7-days sales chart (tap a bar for its value), recent bills, quick
-  actions, setup checklist and backup reminder when relevant.
+- **Home (mobile/tablet)** — calm, glanceable: greeting, today's sales as
+  one big number with a plain sentence (bills + profit/loss after expenses
+  for owner; bills only for employee), compact Sale / Purchase / Expense /
+  Product (employee: Stock) buttons, "Needs your attention" plain-language
+  rows (low stock, customer/supplier dues for owner; setup/backup/install
+  only as one slim row when the list is short), today's activity (last 4
+  entries, tap to open), and **See full report** (owner).
+- **Dashboard (desktop)** — the full rich view: greeting, today's sales /
+  purchases / expenses, net profit today with margin % (owner), stock
+  value, customer & supplier dues (tap through), low-stock list with
+  one-tap Purchase, **Day Closing** card, last-7-days sales chart (tap a
+  bar for its value), recent bills, quick actions, setup checklist and
+  backup reminder when relevant.
 - **Products / Stock** — search, category + low-stock filters; add/edit
   product (name, code, category, brand, unit, selling price, opening stock,
   low-stock alert). Tap a product for **full purchase history** (date,
@@ -122,10 +141,12 @@ Existing device data from the first draft loads unchanged — new settings
   Total billed, paid, balance due; tap to see all their bills and payments;
   record payments (oldest due settled first).
 - **Profit & Loss (owner only)** — Today / This week / This month / Custom:
-  sales, cost of goods, gross profit, expenses, **net profit or loss**
-  (clearly labelled), purchases, stock value, top 5 products by profit,
-  category-wise sales, CSV downloads (sales/purchases/expenses/stock),
-  print report.
+  sales, cost of goods, gross profit with margin %, expenses, **net profit
+  or loss** (clearly labelled), purchases, stock value, last-7-days sales
+  chart, top 5 products by profit, category-wise sales, **Day Closing**
+  (collection split Cash/UPI/Card/Bank, net cash movement, copyable
+  summary), CSV downloads (sales/purchases/expenses/stock), print report.
+  This is where all the mobile-home detail lives — one tap from home.
 - **Users (owner only)** — add employee logins, activate/deactivate, reset
   passwords, change owner password.
 - **Settings (owner only)** — shop name, phone, address, GSTIN, invoice
@@ -174,8 +195,11 @@ what is rendered on every screen.
 
 ## 2-minute presentation walkthrough
 
-1. Login as **owner** (tap the Owner card) → Dashboard: greeting, today's
-   sales/purchases/expenses, net profit with margin, dues, low stock.
+1. Login as **owner** (tap the Owner card) → Home: "Today's sales
+   ₹12,700 — 2 bills, profit ₹2,853 after expenses." Point at *Needs your
+   attention*: low stock, customers owe you, you owe suppliers. "One
+   glance and you know your shop." (On a PC the dashboard shows the full
+   detailed view instead.)
 2. **Wow 1 — Fast billing:** New Sale → tap Cement twice in Fast-Moving
    Items (watch "× 2 in bill"), type `ELC-LED9` + Enter to add bulbs by
    code, tap a recent customer, tap **Full** paid → Save Bill (spinner →
@@ -186,14 +210,16 @@ what is rendered on every screen.
    (A4 / 80mm / 58mm thermal) and Repeat Bill.
 4. **Products → Cement 50kg Bag**: stock, selling price ₹420, **average
    purchase price**, last purchase price, full purchase history at
-   different rates. Back on Dashboard, tap **Purchase** on a low-stock
-   item — the purchase form opens prefilled with supplier, qty and rate.
-5. **Wow 3 — Day Closing:** Dashboard Day Closing card — sales, collection
-   split Cash/UPI, expenses, purchases paid, net cash movement. Tap Copy
-   Summary: "send this to yourself every night when you close the shop."
-6. **Profit & Loss**: This Month — sales, gross profit, expenses, net
-   profit, top products; download Sales CSV. Use **Search** (top) to jump
-   to any bill instantly.
+   different rates. On the desktop Dashboard (or Products → Low stock
+   only), tap **Purchase** on a low-stock item — the purchase form opens
+   prefilled with supplier, qty and rate.
+5. **Wow 3 — Day Closing:** from Home tap **See full report** → Day
+   Closing — sales, collection split Cash/UPI, expenses, purchases paid,
+   net cash movement. Tap Copy Summary: "send this to yourself every
+   night when you close the shop."
+6. **Profit & Loss** (same screen): This Month — sales, gross profit with
+   margin, expenses, net profit, stock value, 7-day chart, top products;
+   download Sales CSV. Use **Search** (top) to jump to any bill instantly.
 7. Logout → login as **employee**: same fast billing, but no cost price, no
    profit, no day closing, no reports. "Your staff can bill in seconds;
    only you see the margin."
