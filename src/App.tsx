@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   EXPENSE_CATEGORIES,
   UNITS,
+  addEstimate,
   addExpense,
   addParty,
   addProduct,
@@ -12,13 +13,42 @@ import {
   archiveProduct,
   billDue,
   billShareText,
+  cancelEstimate,
+  deleteEstimate,
+  deleteParty,
+  deletePayment,
+  deleteCategory,
+  deletePurchase,
+  deleteSale,
+  estimateAgeDays,
+  estimateRateChanges,
+  estimateShareText,
+  estimateStatus,
+  renameCategory,
+  renameUser,
+  updateEstimate,
+  updateParty,
+  updatePayment,
+  updatePurchase,
+  updateSale,
   dayClosing,
   dayClosingText,
   discountAmount,
   dueReminderText,
-  fastMovingProducts,
   homeSummary,
+  allCategories,
+  findPartyByPhone,
+  normalizePartyPhone,
+  parseProductCsv,
+  importProducts,
+  IMPORT_TEMPLATE,
+  searchProducts,
+  type ImportRow,
+  type ImportSummary,
   lastSupplierForProduct,
+  lastPurchaseRates,
+  partyDue,
+  consumeLoadIssue,
   normalizeState,
   recentActivity,
   recentCustomers,
@@ -52,11 +82,20 @@ import {
   type Party,
   type Product,
   type ReceiptSize,
+  type Estimate,
   type Purchase,
   type Sale,
   type State,
   type User,
 } from './store';
+import {
+  backendConfig,
+  createBackend,
+  isValidUsername,
+  newRequestId,
+  plainError,
+  type BackendApi,
+} from './backend';
 
 type View = { name: string; param?: string; data?: any };
 
@@ -71,6 +110,12 @@ interface Ctx {
   state: State;
   user: User;
   isOwner: boolean;
+  /** 'demo' = localStorage demo; 'backend' = secure Supabase backend. */
+  mode: 'demo' | 'backend';
+  /** Null in demo mode. In backend mode every write goes through here. */
+  backend: BackendApi | null;
+  /** Re-fetch shared data from the server (backend mode). Returns fresh state. */
+  refresh: () => Promise<State>;
   go: (name: string, param?: string, data?: any) => void;
   setState: (s: State) => void;
   toast: (msg: string, kind?: 'success' | 'error' | 'info') => void;
@@ -79,9 +124,37 @@ interface Ctx {
 }
 
 const num = (s: string) => {
-  const n = parseFloat(s);
+  const clean = String(s || '').trim().replace(/^₹\s*/, '').replace(/,/g, '');
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(clean)) return 0;
+  const n = Number(clean);
   return Number.isFinite(n) ? n : 0;
 };
+
+const isValidNumberText = (s: string) =>
+  s.trim() === '' || /^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(s.trim().replace(/^₹\s*/, '').replace(/,/g, ''));
+
+// Global in-flight save guard: modal close / navigation / logout cannot
+// interrupt a save and reopen the same form for a duplicate entry.
+let mutationBusyCount = 0;
+const mutationBusy = () => mutationBusyCount > 0;
+
+function loadDraft<T>(key: string): T | null {
+  try {
+    const raw = sessionStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+function saveDraft(key: string, value: unknown) {
+  try { sessionStorage.setItem(key, JSON.stringify(value)); } catch { /* ignore */ }
+}
+function clearDraft(key: string) {
+  try { sessionStorage.removeItem(key); } catch { /* ignore */ }
+}
+
+const fmtQty = (n: number) =>
+  Number.isInteger(n) ? String(n) : String(Math.round(n * 100) / 100);
 
 function download(filename: string, content: string, type = 'text/csv') {
   const blob = new Blob([content], { type });
@@ -89,20 +162,35 @@ function download(filename: string, content: string, type = 'text/csv') {
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-const csvCell = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
+const csvCell = (v: string | number) => {
+  let text = String(v);
+  // Neutralise spreadsheet formula injection from names/notes.
+  if (/^[\t\r ]*[=+\-@]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+};
 const toCsv = (rows: (string | number)[][]) => rows.map((r) => r.map(csvCell).join(',')).join('\n');
 
 function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  const guardedClose = () => {
+    if (!mutationBusy()) onClose();
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') guardedClose(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  });
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop" onClick={guardedClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={title}>
         <div className="modal-head">
           <h2>{title}</h2>
-          <button className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
+          <button className="icon-btn" onClick={guardedClose} aria-label="Close">✕</button>
         </div>
         {children}
       </div>
@@ -135,24 +223,96 @@ type SavePhase = 'idle' | 'saving' | 'saved';
  * (storage itself is instant). The action runs after the spinner shows;
  * navigation/closing happens after the check, in the caller.
  */
+// ---------- Tally-style Enter navigation ----------
+// Enter moves to the next field in every form (Shift+Enter back), so the
+// counter can bill start-to-finish from the keyboard like in Tally.
+type EnterField = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement;
+
+function focusEnterField(el: HTMLElement) {
+  el.focus({ preventScroll: true });
+  el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  if (el instanceof HTMLInputElement && !['date', 'checkbox', 'radio', 'file'].includes(el.type)) {
+    try { el.select(); } catch { /* number inputs in some browsers */ }
+  }
+}
+
+function enterNavFields(scope: Element): EnterField[] {
+  return Array.from(scope.querySelectorAll<EnterField>('input, select, textarea, [data-enter-field]')).filter((el) => {
+    if ((el as HTMLButtonElement).disabled || (el as HTMLInputElement).readOnly) return false;
+    if (el instanceof HTMLInputElement && ['hidden', 'file', 'checkbox', 'radio', 'button', 'submit'].includes(el.type)) return false;
+    if (el.hasAttribute('data-enter-skip')) return false;
+    return el.getClientRects().length > 0;
+  });
+}
+
+function submitEnterScope(scope: Element) {
+  if (scope instanceof HTMLFormElement) {
+    const btn = scope.querySelector<HTMLButtonElement>('.save-btn:not([disabled]), button[type="submit"]:not([disabled])');
+    scope.requestSubmit(btn || undefined);
+  } else {
+    scope.querySelector<HTMLButtonElement>('.save-btn:not([disabled])')?.click();
+  }
+}
+
+/** Move focus one field forward/back from `from` within its form. */
+function enterNavStep(from: HTMLElement, dir: 1 | -1): boolean {
+  const scope = from.closest('form, [data-enter-scope]');
+  if (!scope) return false;
+  const fields = enterNavFields(scope);
+  const idx = fields.indexOf(from as EnterField);
+  const next = fields[idx + dir];
+  if (next) { focusEnterField(next); return true; }
+  if (dir === 1) {
+    const saveBtn = scope.querySelector<HTMLButtonElement>('.save-btn:not([disabled])');
+    if (saveBtn) { focusEnterField(saveBtn); return true; }
+  }
+  return false;
+}
+
+function useEnterNavigation() {
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.key !== 'Enter' || e.isComposing) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || !(target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement || target.hasAttribute('data-enter-field'))) return;
+      if (target.closest('[data-enter-custom]')) return; // picker / code entry handle their own Enter
+      const scope = target.closest('form, [data-enter-scope]');
+      if (!scope) return;
+      const ctrl = e.ctrlKey || e.metaKey;
+      if (target instanceof HTMLTextAreaElement && !ctrl) return; // Enter = newline
+      e.preventDefault();
+      if (ctrl) { submitEnterScope(scope); return; }
+      if (target.hasAttribute('data-enter-submit') && !e.shiftKey) { submitEnterScope(scope); return; }
+      enterNavStep(target, e.shiftKey ? -1 : 1);
+    };
+    document.addEventListener('keydown', handler, true);
+    return () => document.removeEventListener('keydown', handler, true);
+  }, []);
+}
+
 function useSave() {
   const [phase, setPhase] = useState<SavePhase>('idle');
   const busyRef = useRef(false);
-  const run = async <T,>(fn: () => T): Promise<T> => {
+  const run = async <T,>(fn: () => T | Promise<T>): Promise<T> => {
     if (busyRef.current) throw new Error('__busy__');
     busyRef.current = true;
+    mutationBusyCount += 1;
     setPhase('saving');
-    await delay(reducedMotion() ? 60 : 380);
+    await delay(reducedMotion() ? 0 : 30);
     try {
-      const result = fn();
+      // In backend mode this awaits the server: spinner stays until the
+      // server confirms, and a failure shows an error — never fake success.
+      const result = await fn();
       setPhase('saved');
-      await delay(reducedMotion() ? 0 : 240);
+      await delay(reducedMotion() ? 0 : 180);
       setPhase('idle');
       busyRef.current = false;
+      mutationBusyCount = Math.max(0, mutationBusyCount - 1);
       return result;
     } catch (e) {
       setPhase('idle');
       busyRef.current = false;
+      mutationBusyCount = Math.max(0, mutationBusyCount - 1);
       throw e;
     }
   };
@@ -160,15 +320,15 @@ function useSave() {
 }
 
 function SaveButton({
-  phase, label, savingLabel = 'Saving…', savedLabel = 'Saved', className = 'btn', type = 'submit', onClick,
+  phase, label, savingLabel = 'Saving…', savedLabel = 'Saved', className = 'btn', type = 'submit', onClick, disabled = false,
 }: {
   phase: SavePhase; label: string; savingLabel?: string; savedLabel?: string;
-  className?: string; type?: 'submit' | 'button'; onClick?: () => void;
+  className?: string; type?: 'submit' | 'button'; onClick?: () => void; disabled?: boolean;
 }) {
   return (
     <button
       className={`${className} save-btn phase-${phase}`} type={type} onClick={onClick}
-      disabled={phase !== 'idle'} aria-live="polite"
+      disabled={disabled || phase !== 'idle'} aria-live="polite"
     >
       {phase === 'saving' && <span className="spinner" aria-hidden="true" />}
       {phase === 'saved' && (
@@ -182,17 +342,22 @@ function SaveButton({
 }
 
 function MoneyInput({
-  value, onChange, placeholder = '0', autoFocus, ariaLabel,
+  value, onChange, placeholder = '0', autoFocus, ariaLabel, inputId, dataField, enterCustom, onKeyDown,
 }: {
   value: string; onChange: (v: string) => void; placeholder?: string; autoFocus?: boolean; ariaLabel?: string;
+  inputId?: string; dataField?: string; enterCustom?: boolean;
+  onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }) {
   return (
     <span className="input-wrap">
       <span className="input-prefix">₹</span>
       <input
-        className="input has-prefix" type="number" min="0" step="any" inputMode="decimal"
+        id={inputId}
+        className="input has-prefix" type="text" inputMode="decimal" autoComplete="off"
         value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder}
         autoFocus={autoFocus} aria-label={ariaLabel}
+        data-field={dataField} data-enter-custom={enterCustom || undefined}
+        onKeyDown={onKeyDown}
       />
     </span>
   );
@@ -203,12 +368,27 @@ function Segmented({
 }: {
   options: string[]; value: string; onChange: (v: string) => void; ariaLabel?: string;
 }) {
+  const choose = (next: string, current: HTMLButtonElement) => {
+    onChange(next);
+    window.setTimeout(() => {
+      const buttons = current.parentElement?.querySelectorAll<HTMLButtonElement>('button');
+      buttons?.[options.indexOf(next)]?.focus();
+    }, 0);
+  };
   return (
     <div className="segmented" role="group" aria-label={ariaLabel || 'Choose'}>
-      {options.map((o) => (
+      {options.map((o, i) => (
         <button
           key={o} type="button" className={value === o ? 'active' : ''}
           aria-pressed={value === o} onClick={() => onChange(o)}
+          tabIndex={value === o ? 0 : -1}
+          data-enter-field={value === o ? true : undefined}
+          onKeyDown={(e) => {
+            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+            e.preventDefault();
+            const next = options[(i + (e.key === 'ArrowRight' ? 1 : -1) + options.length) % options.length];
+            choose(next, e.currentTarget);
+          }}
         >
           {o}
         </button>
@@ -307,6 +487,7 @@ async function copyText(text: string): Promise<boolean> {
 
 function DueBadge({ total, due, status }: { total: number; due: number; status?: string }) {
   if (status === 'void') return <span className="badge red">VOID</span>;
+  if (status === 'deleted') return <span className="badge red">DELETED</span>;
   if (due <= 0) return <span className="badge green">Paid</span>;
   if (due < total) return <span className="badge amber">Part paid · {fmtMoney(due)} due</span>;
   return <span className="badge amber">{fmtMoney(due)} due</span>;
@@ -320,10 +501,56 @@ function StockBadge({ p }: { p: Product }) {
 
 // ---------------------------------------------------------------- App shell
 
+// Backend mode is decided by env vars only (see src/backend.ts).
+// Demo mode: localStorage, demo logins, seeded data — unchanged.
+// Backend mode: Supabase Auth + RLS, shared data, NO demo seed/hints,
+// and never a silent fallback to demo data on error.
+const backend: BackendApi | null =
+  backendConfig.mode === 'backend' ? createBackend(backendConfig) : null;
+const isBackendMode = backendConfig.mode === 'backend';
+
+const VIEW_NAMES = new Set([
+  'dashboard', 'more', 'products', 'product', 'purchases', 'purchase-new',
+  'purchase', 'sales', 'estimates', 'estimate', 'sale-new', 'sale',
+  'expenses', 'customers', 'customer', 'suppliers', 'supplier',
+  'reports', 'users', 'settings',
+]);
+
+function viewFromHash(): View {
+  try {
+    const raw = window.location.hash.replace(/^#\/?/, '');
+    const [name, param] = raw.split('/');
+    if (VIEW_NAMES.has(name)) {
+      return { name, param: param ? decodeURIComponent(param) : undefined };
+    }
+  } catch { /* fall through */ }
+  return { name: 'dashboard' };
+}
+
+function hashForView(view: View): string {
+  return `#/${view.name}${view.param ? `/${encodeURIComponent(view.param)}` : ''}`;
+}
+
+function blankState(): State {
+  const s = emptyState();
+  s.users = [];
+  s.settings = { ...s.settings, shopName: 'RTC Hardware', phone: '', address: '' };
+  return s;
+}
+
 export default function App() {
-  const [state, setStateRaw] = useState<State>(() => loadState());
-  const [sessionId, setSessionId] = useState<string | null>(() => loadSession());
-  const [view, setView] = useState<View>({ name: 'dashboard' });
+  useEnterNavigation();
+  const [state, setStateRaw] = useState<State>(() => (isBackendMode ? blankState() : loadState()));
+  const [sessionId, setSessionId] = useState<string | null>(() =>
+    isBackendMode ? null : loadSession(),
+  );
+  const [backendUser, setBackendUser] = useState<User | null>(null);
+  const [backendPhase, setBackendPhase] = useState<
+    'checking' | 'signed-out' | 'ready' | 'error'
+  >('checking');
+  const [backendError, setBackendError] = useState('');
+  const [initNonce, setInitNonce] = useState(0);
+  const [view, setView] = useState<View>(() => viewFromHash());
   const [toasts, setToasts] = useState<{ id: number; msg: string; kind: string }[]>([]);
   const [printNode, setPrintNode] = useState<ReactNode>(null);
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
@@ -333,9 +560,99 @@ export default function App() {
   const [confirmState, setConfirmState] = useState<{
     opts: ConfirmOptions; resolve: (v: boolean) => void; busy: boolean;
   } | null>(null);
+  const backendUserRef = useRef<User | null>(null);
+  backendUserRef.current = backendUser;
+  const confirmRef = useRef<typeof confirmState>(null);
+  confirmRef.current = confirmState;
+  const confirmButtonRef = useRef<HTMLButtonElement>(null);
+  const loadIssueShown = useRef(false);
 
-  const user = state.users.find((u) => u.id === sessionId && u.active) || null;
+  const user = isBackendMode
+    ? backendUser
+    : state.users.find((u) => u.id === sessionId && u.active) || null;
   const isOwner = user?.role === 'owner';
+
+  const toast = (msg: string, kind: 'success' | 'error' | 'info' = 'success') => {
+    const id = Date.now() + Math.random();
+    setToasts((t) => [...t.slice(-2), { id, msg, kind }]);
+    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3400);
+  };
+
+  useEffect(() => {
+    if (loadIssueShown.current) return;
+    const issue = consumeLoadIssue();
+    if (issue) {
+      loadIssueShown.current = true;
+      toast(issue, 'error');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** Fetch the shared shop data from the server and replace local state. */
+  const refreshSeq = useRef(0);
+  const refresh = async (): Promise<State> => {
+    const me = backendUserRef.current;
+    if (!backend || !me) return state;
+    const seq = ++refreshSeq.current;
+    const fresh = await backend.fetchState(me);
+    if (seq !== refreshSeq.current) return fresh; // a newer refresh wins
+    const self = fresh.users.find((u) => u.id === me.id);
+    if (!self || !self.active) {
+      // Deactivated (or profile removed) while signed in: access ends now.
+      await backend.signOut().catch(() => undefined);
+      setBackendUser(null);
+      setStateRaw(blankState());
+      setBackendPhase('signed-out');
+      toast('This login is deactivated. Ask the owner to activate it.', 'error');
+      return fresh;
+    }
+    if (self.role !== me.role || self.name !== me.name) setBackendUser(self);
+    setStateRaw(fresh);
+    return fresh;
+  };
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+
+  // Backend session restore on load.
+  useEffect(() => {
+    if (!backend) return;
+    let cancelled = false;
+    (async () => {
+      setBackendPhase('checking');
+      try {
+        const me = await backend.currentUser();
+        if (cancelled) return;
+        if (!me) {
+          setBackendPhase('signed-out');
+          return;
+        }
+        const fresh = await backend.fetchState(me);
+        if (cancelled) return;
+        setBackendUser(me);
+        setStateRaw(fresh);
+        setBackendPhase('ready');
+      } catch (err) {
+        if (cancelled) return;
+        setBackendError(plainError(err));
+        setBackendPhase('error');
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [initNonce]);
+
+  // Live updates: another device's bill appears here without reload.
+  useEffect(() => {
+    if (!backend || backendPhase !== 'ready') return;
+    const unsubscribe = backend.subscribe(() => {
+      refreshRef.current().catch(() => undefined);
+    });
+    const onFocus = () => refreshRef.current().catch(() => undefined);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [backendPhase]);
 
   useEffect(() => {
     const t = window.setTimeout(() => setBooting(false), reducedMotion() ? 120 : 600);
@@ -364,6 +681,34 @@ export default function App() {
   }, [view]);
 
   useEffect(() => {
+    const onPop = () => setView(viewFromHash());
+    window.addEventListener('popstate', onPop);
+    window.addEventListener('hashchange', onPop);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('hashchange', onPop);
+    };
+  }, []);
+
+  useEffect(() => {
+    const clearPrint = () => setPrintNode(null);
+    window.addEventListener('afterprint', clearPrint);
+    return () => window.removeEventListener('afterprint', clearPrint);
+  }, []);
+
+  useEffect(() => {
+    if (confirmState) {
+      window.setTimeout(() => confirmButtonRef.current?.focus(), 30);
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') void answerConfirm(false);
+      };
+      document.addEventListener('keydown', onKey);
+      return () => document.removeEventListener('keydown', onKey);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [!!confirmState]);
+
+  useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
       const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
@@ -381,39 +726,79 @@ export default function App() {
 
   const setState = (next: State) => {
     setStateRaw(next);
-    saveState(next);
+    // Backend mode never writes shop data to localStorage.
+    if (!isBackendMode && !saveState(next)) {
+      toast('Device storage is full — this change may not survive a refresh. Download a backup now.', 'error');
+    }
   };
 
-  const toast = (msg: string, kind: 'success' | 'error' | 'info' = 'success') => {
-    const id = Date.now() + Math.random();
-    setToasts((t) => [...t.slice(-2), { id, msg, kind }]);
-    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3400);
+  const confirm = (opts: ConfirmOptions) => {
+    if (confirmRef.current) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const next = { opts, resolve, busy: false };
+      confirmRef.current = next;
+      setConfirmState(next);
+    });
   };
-
-  const confirm = (opts: ConfirmOptions) =>
-    new Promise<boolean>((resolve) => setConfirmState({ opts, resolve, busy: false }));
 
   const answerConfirm = async (value: boolean) => {
-    if (!confirmState) return;
+    const current = confirmRef.current;
+    if (!current || current.busy) return;
     if (value) {
-      setConfirmState({ ...confirmState, busy: true });
-      await delay(reducedMotion() ? 60 : 380);
+      const busyState = { ...current, busy: true };
+      confirmRef.current = busyState;
+      setConfirmState(busyState);
+      await delay(reducedMotion() ? 30 : 180);
     }
-    confirmState.resolve(value);
+    confirmRef.current = null;
     setConfirmState(null);
+    current.resolve(value);
   };
 
-  const go = (name: string, param?: string, data?: any) => setView({ name, param, data });
+  const go = (name: string, param?: string, data?: any) => {
+    if (mutationBusy()) {
+      toast('Saving… please wait a moment.', 'info');
+      return;
+    }
+    const next = { name, param, data };
+    setView(next);
+    const hash = hashForView(next);
+    if (window.location.hash !== hash) {
+      window.history.pushState({ view: name, param }, '', hash);
+    }
+  };
 
   const printDoc = (node: ReactNode) => {
     setPrintNode(node);
-    window.setTimeout(() => window.print(), 80);
+    window.setTimeout(() => {
+      window.print();
+      // afterprint clears in most browsers; fallback so Ctrl+P later
+      // does not reprint a stale invoice.
+      window.setTimeout(() => setPrintNode(null), 1500);
+    }, 80);
   };
 
-  const logout = () => {
-    setSessionId(null);
-    saveSession(null);
+  const logout = async () => {
+    if (mutationBusy()) {
+      toast('Saving… please wait a moment.', 'info');
+      return;
+    }
+    clearDraft('rtc-draft-sale');
+    clearDraft('rtc-draft-purchase');
+    try {
+      navigator.serviceWorker?.controller?.postMessage({ type: 'CLEAR_SHOP_CACHE' });
+    } catch { /* ignore */ }
+    if (backend) {
+      await backend.signOut().catch(() => undefined);
+      setBackendUser(null);
+      setStateRaw(blankState());
+      setBackendPhase('signed-out');
+    } else {
+      setSessionId(null);
+      saveSession(null);
+    }
     setView({ name: 'dashboard' });
+    window.history.replaceState({}, '', '#/dashboard');
   };
 
   const install = async () => {
@@ -437,7 +822,13 @@ export default function App() {
   const overlays = (
     <>
       {splash}
-      {!online && <div className="offline-pill">● Offline — data saved on this device</div>}
+      {!online && (
+        <div className="offline-pill">
+          {isBackendMode
+            ? '● Offline — saving needs internet connection'
+            : '● Offline — data saved on this device'}
+        </div>
+      )}
       <div className="toast-stack">
         {toasts.map((t) => (
           <div key={t.id} className={`toast toast-${t.kind}`}>
@@ -447,16 +838,17 @@ export default function App() {
         ))}
       </div>
       {confirmState && (
-        <div className="modal-backdrop" onClick={() => answerConfirm(false)}>
+        <div className="modal-backdrop" onClick={() => { if (!confirmState.busy) void answerConfirm(false); }}>
           <div className="modal confirm-modal" onClick={(e) => e.stopPropagation()} role="alertdialog" aria-label={confirmState.opts.title}>
             <div className={`confirm-ico${confirmState.opts.danger ? ' danger' : ''}`}>{confirmState.opts.danger ? '!' : '?'}</div>
             <h2>{confirmState.opts.title}</h2>
             <p className="confirm-msg">{confirmState.opts.message}</p>
             <div className="btn-row confirm-actions">
-              <button className="btn secondary" onClick={() => answerConfirm(false)} disabled={confirmState.busy}>Cancel</button>
+              <button className="btn secondary" onClick={() => void answerConfirm(false)} disabled={confirmState.busy}>Cancel</button>
               <button
+                ref={confirmButtonRef}
                 className={`btn${confirmState.opts.danger ? ' danger-solid' : ''}`}
-                onClick={() => answerConfirm(true)} disabled={confirmState.busy}
+                onClick={() => void answerConfirm(true)} disabled={confirmState.busy}
               >
                 {confirmState.busy && <span className="spinner" aria-hidden="true" />}
                 {confirmState.busy ? 'Working…' : confirmState.opts.confirmLabel || 'Yes, continue'}
@@ -468,15 +860,93 @@ export default function App() {
     </>
   );
 
+  if (backendConfig.mode === 'misconfigured') {
+    return (
+      <>
+        <div className="login-wrap">
+          <div className="login-card">
+            <div className="login-mark">!</div>
+            <h1>Setup incomplete</h1>
+            <p className="sub">
+              Only one of VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY is set.
+              Set both for the secure backend, or remove both for demo mode.
+              See supabase/SETUP.md.
+            </p>
+          </div>
+        </div>
+        {overlays}
+      </>
+    );
+  }
+
+  if (isBackendMode && backendPhase === 'checking') {
+    return (
+      <>
+        <div className="login-wrap">
+          <div className="login-card">
+            <div className="login-mark">H</div>
+            <h1>RTC Hardware</h1>
+            <p className="sub">Connecting to your shop data…</p>
+            <div className="boot-bar"><span /></div>
+          </div>
+        </div>
+        {overlays}
+      </>
+    );
+  }
+
+  if (isBackendMode && backendPhase === 'error') {
+    return (
+      <>
+        <div className="login-wrap">
+          <div className="login-card">
+            <div className="login-mark">!</div>
+            <h1>Could not load shop data</h1>
+            <div className="error-box">{backendError}</div>
+            <p className="sub">
+              Your data is safe on the server. Check internet connection and try again.
+            </p>
+            <div className="btn-row">
+              <button className="btn" onClick={() => setInitNonce((n) => n + 1)}>Try Again</button>
+              <button
+                className="btn secondary"
+                onClick={async () => {
+                  await backend?.signOut().catch(() => undefined);
+                  setBackendUser(null);
+                  setBackendPhase('signed-out');
+                }}
+              >
+                Back to Login
+              </button>
+            </div>
+          </div>
+        </div>
+        {overlays}
+      </>
+    );
+  }
+
   if (!user) {
     return (
       <>
         <Login
           state={state}
-          shopName={state.settings.shopName}
+          shopName={isBackendMode ? 'RTC Hardware' : state.settings.shopName}
+          backendMode={isBackendMode}
+          onBackendLogin={async (username, password) => {
+            if (!backend) throw new Error('Backend is not configured.');
+            const me = await backend.signIn(username, password);
+            const fresh = await backend.fetchState(me);
+            setBackendUser(me);
+            setStateRaw(fresh);
+            setBackendPhase('ready');
+            return me;
+          }}
           onLogin={(u) => {
-            setSessionId(u.id);
-            saveSession(u.id);
+            if (!isBackendMode) {
+              setSessionId(u.id);
+              saveSession(u.id);
+            }
             setView({ name: 'dashboard' });
             toast(['Shop', 'Counter'].includes(u.name.split(' ')[0]) ? 'Welcome back' : `Welcome back, ${u.name.split(' ')[0]}`, 'info');
           }}
@@ -486,13 +956,20 @@ export default function App() {
     );
   }
 
-  const ctx: Ctx = { state, user, isOwner, go, setState, toast, confirm, printDoc };
+  const ctx: Ctx = {
+    state, user, isOwner,
+    mode: isBackendMode ? 'backend' : 'demo',
+    backend,
+    refresh,
+    go, setState, toast, confirm, printDoc,
+  };
 
   const navItems: { name: string; label: string; icon: string; ownerOnly?: boolean }[] = [
     { name: 'dashboard', label: 'Dashboard', icon: '⌂' },
     { name: 'products', label: 'Products / Stock', icon: '▦' },
     { name: 'sale-new', label: 'New Sale', icon: '🧾' },
     { name: 'sales', label: 'Sales', icon: '₹' },
+    { name: 'estimates', label: 'Estimates', icon: '✧' },
     { name: 'purchase-new', label: 'New Purchase', icon: '⇥' },
     { name: 'purchases', label: 'Purchases', icon: '⇤' },
     { name: 'expenses', label: 'Expenses', icon: '✎' },
@@ -506,6 +983,7 @@ export default function App() {
   const activeNav =
     view.name === 'product' ? 'products'
     : view.name === 'sale' ? 'sales'
+    : view.name === 'estimate' ? 'estimates'
     : view.name === 'purchase' ? 'purchases'
     : view.name === 'customer' ? 'customers'
     : view.name === 'supplier' ? 'suppliers'
@@ -596,18 +1074,30 @@ function GlobalSearch({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
   const [q, setQ] = useState('');
   const query = q.trim().toLowerCase();
   const match = (...parts: (string | undefined)[]) =>
-    !query || parts.some((x) => (x || '').toLowerCase().includes(query));
+    !!query && parts.some((x) => (x || '').toLowerCase().includes(query));
 
   const products = state.products.filter((p) => !p.archived && match(p.name, p.code, p.brand)).slice(0, 5);
   const customers = state.customers.filter((c) => match(c.name, c.phone)).slice(0, 4);
   const suppliers = state.suppliers.filter((c) => match(c.name, c.phone)).slice(0, 4);
   const sales = [...state.sales].sort((a, b) => b.date.localeCompare(a.date))
+    .filter((x) => x.status !== 'deleted')
     .filter((x) => match(x.billNo, x.customerName, x.customerPhone)).slice(0, 4);
+  const estimates = [...(state.estimates || [])].sort((a, b) => b.date.localeCompare(a.date))
+    .filter((x) => match(x.estimateNo, x.customerName, x.customerPhone)).slice(0, 4);
   const purchases = [...state.purchases].sort((a, b) => b.date.localeCompare(a.date))
+    .filter((x) => x.status !== 'deleted')
     .filter((x) => match(x.billNo, x.supplierName)).slice(0, 4);
-  const nothing = query && !products.length && !customers.length && !suppliers.length && !sales.length && !purchases.length;
+  const nothing = query && !products.length && !customers.length && !suppliers.length && !sales.length && !estimates.length && !purchases.length;
 
   const jump = (name: string, param?: string) => { onClose(); go(name, param); };
+  const firstResult = products[0]
+    ? () => jump('product', products[0].id)
+    : customers[0] ? () => jump('customer', customers[0].id)
+    : suppliers[0] ? () => jump('supplier', suppliers[0].id)
+    : sales[0] ? () => jump('sale', sales[0].id)
+    : estimates[0] ? () => jump('estimate', estimates[0].id)
+    : purchases[0] ? () => jump('purchase', purchases[0].id)
+    : null;
 
   return (
     <div className="modal-backdrop search-backdrop" onClick={onClose}>
@@ -616,8 +1106,11 @@ function GlobalSearch({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
           <span className="search-ico">⌕</span>
           <input
             autoFocus value={q} onChange={(e) => setQ(e.target.value)}
-            placeholder="Search product, customer, supplier or bill no…"
-            onKeyDown={(e) => { if (e.key === 'Escape') onClose(); }}
+            placeholder="Search product, customer, estimate or bill no…"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') onClose();
+              if (e.key === 'Enter' && firstResult) { e.preventDefault(); firstResult(); }
+            }}
             aria-label="Global search"
           />
           <button className="icon-btn" onClick={onClose} aria-label="Close search">✕</button>
@@ -662,6 +1155,17 @@ function GlobalSearch({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
               {sales.map((x) => (
                 <button key={x.id} className="list-row" onClick={() => jump('sale', x.id)}>
                   <span><span className="strong">{x.billNo}</span> · {x.customerName}<br /><span className="muted small">{fmtDate(x.date)}</span></span>
+                  <span className="strong">{fmtMoney(x.total)}</span>
+                </button>
+              ))}
+            </>
+          )}
+          {estimates.length > 0 && (
+            <>
+              <div className="search-group">Estimates</div>
+              {estimates.map((x) => (
+                <button key={x.id} className="list-row" onClick={() => jump('estimate', x.id)}>
+                  <span><span className="strong">{x.estimateNo}</span> · {x.customerName}<br /><span className="muted small">{x.customerPhone} · {fmtDate(x.date)}</span></span>
                   <span className="strong">{fmtMoney(x.total)}</span>
                 </button>
               ))}
@@ -713,6 +1217,8 @@ function CurrentView({
     case 'purchase-new': return <PurchaseNew ctx={ctx} prefill={view.data} />;
     case 'purchase': return <PurchaseDetail ctx={ctx} id={view.param || ''} />;
     case 'sales': return <Sales ctx={ctx} />;
+    case 'estimates': return <Estimates ctx={ctx} />;
+    case 'estimate': return <EstimateDetail ctx={ctx} id={view.param || ''} />;
     case 'sale-new': return <SaleNew ctx={ctx} prefill={view.data} />;
     case 'sale': return <SaleDetail ctx={ctx} id={view.param || ''} />;
     case 'expenses': return <Expenses ctx={ctx} initialAdd={!!view.data?.add} />;
@@ -729,7 +1235,15 @@ function CurrentView({
 
 // ---------------------------------------------------------------- Login
 
-function Login({ state, shopName, onLogin }: { state: State; shopName: string; onLogin: (u: User) => void }) {
+function Login({
+  state, shopName, onLogin, backendMode = false, onBackendLogin,
+}: {
+  state: State;
+  shopName: string;
+  onLogin: (u: User) => void;
+  backendMode?: boolean;
+  onBackendLogin?: (username: string, password: string) => Promise<User>;
+}) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -741,7 +1255,13 @@ function Login({ state, shopName, onLogin }: { state: State; shopName: string; o
     e.preventDefault();
     setError('');
     try {
-      const u = await save.run(() => {
+      const u = await save.run(async () => {
+        if (backendMode) {
+          if (!isValidUsername(username)) {
+            throw new Error('Wrong username or password. Please try again.');
+          }
+          return onBackendLogin!(username, password);
+        }
         const found = state.users.find(
           (x) => x.username.toLowerCase() === username.trim().toLowerCase() && x.passwordHash === hashPassword(password),
         );
@@ -754,6 +1274,7 @@ function Login({ state, shopName, onLogin }: { state: State; shopName: string; o
       if (err instanceof Error && err.message !== '__busy__') {
         setError(err.message);
         setShakeKey((k) => k + 1);
+        window.setTimeout(() => document.getElementById('login-password')?.focus(), 30);
       }
     }
   };
@@ -766,7 +1287,7 @@ function Login({ state, shopName, onLogin }: { state: State; shopName: string; o
 
   return (
     <div className="login-wrap">
-      <form key={shakeKey} className={`login-card${error ? ' shake' : ''}`} onSubmit={submit}>
+      <form className={`login-card${error ? ' shake' : ''}`} onSubmit={submit} key={shakeKey ? 'login' : 'login'}>
         <div className="login-mark">{(shopName || 'H').trim().charAt(0).toUpperCase()}</div>
         <h1>{shopName}</h1>
         <p className="sub">Stock, purchases, sales and profit — in one simple system.</p>
@@ -780,9 +1301,10 @@ function Login({ state, shopName, onLogin }: { state: State; shopName: string; o
         <Field label="Password">
           <span className="input-wrap">
             <input
+              id="login-password"
               className="input input-lg has-suffix" type={showPassword ? 'text' : 'password'}
               value={password} onChange={(e) => setPassword(e.target.value)}
-              autoComplete="current-password" placeholder="Enter password" required
+              autoComplete="current-password" placeholder="Enter password" required data-enter-submit
             />
             <button
               type="button" className="input-suffix-btn" onClick={() => setShowPassword(!showPassword)}
@@ -793,6 +1315,7 @@ function Login({ state, shopName, onLogin }: { state: State; shopName: string; o
           </span>
         </Field>
         <SaveButton phase={save.phase} label="Login" savingLabel="Checking…" savedLabel="Welcome!" />
+        {!backendMode && (
         <div className="demo-hint">
           <strong>Demo logins</strong> — tap a card to fill:
           <div className="role-cards">
@@ -808,6 +1331,7 @@ function Login({ state, shopName, onLogin }: { state: State; shopName: string; o
             </button>
           </div>
         </div>
+        )}
       </form>
     </div>
   );
@@ -820,7 +1344,7 @@ function Dashboard({
 }: {
   ctx: Ctx; installAvailable?: boolean; onInstall?: () => void;
 }) {
-  const { state, isOwner, go, setState, toast, user } = ctx;
+  const { state, isOwner, go, setState, toast, user, backend, refresh } = ctx;
   const simpleHome = useSimpleHome();
   const today = todayStr();
   const [chartSel, setChartSel] = useState<string | null>(null);
@@ -831,11 +1355,10 @@ function Dashboard({
   const purchasesToday = round2(todayPurchases.reduce((a, x) => a + x.total, 0));
   const expensesToday = round2(todayExpenses.reduce((a, e) => a + e.amount, 0));
   const plToday = useMemo(() => profitLoss(state, today, today), [state, today]);
-  const closing = useMemo(() => dayClosing(state, today), [state, today]);
   const margin = salesToday > 0 ? Math.round((plToday.grossProfit / salesToday) * 100) : 0;
   const lowStock = state.products.filter((x) => !x.archived && x.stock <= x.lowStockQty);
-  const receivable = round2(state.sales.filter((x) => x.status === 'active').reduce((a, x) => a + billDue(state, x), 0));
-  const payable = round2(state.purchases.filter((x) => x.status === 'active').reduce((a, x) => a + billDue(state, x), 0));
+  const receivable = round2(partySummaries(state, 'customer').reduce((a, x) => a + x.due, 0));
+  const payable = round2(partySummaries(state, 'supplier').reduce((a, x) => a + x.due, 0));
   const stockValue = round2(state.products.filter((x) => !x.archived).reduce((a, x) => a + x.stock * x.avgCost, 0));
 
   const hour = new Date().getHours();
@@ -861,10 +1384,19 @@ function Dashboard({
   const steps = setupChecklist(state);
   const stepsDone = steps.filter((x) => x.done).length;
   const showSetup = isOwner && !state.settings.setupDismissed && stepsDone < steps.length;
-  const dismissSetup = () => {
-    const next = clone(state);
-    next.settings.setupDismissed = true;
-    setState(next);
+  const dismissSetup = async () => {
+    try {
+      if (backend) {
+        await backend.updateSettings({ setupDismissed: true });
+        await refresh();
+      } else {
+        const next = clone(state);
+        next.settings.setupDismissed = true;
+        setState(next);
+      }
+    } catch (err) {
+      toast(plainError(err), 'error');
+    }
   };
 
   // Backup reminder (owner): never backed up or older than 14 days.
@@ -874,12 +1406,21 @@ function Dashboard({
     : null;
   const nudgeUntil = state.settings.backupNudgeDismissedUntil;
   const showBackupNudge = isOwner && (backupAgeDays === null || backupAgeDays > 14) && (!nudgeUntil || nudgeUntil < today);
-  const dismissBackupNudge = () => {
-    const next = clone(state);
+  const dismissBackupNudge = async () => {
     const d = new Date();
     d.setDate(d.getDate() + 7);
-    next.settings.backupNudgeDismissedUntil = todayStr(d);
-    setState(next);
+    try {
+      if (backend) {
+        await backend.updateSettings({ backupNudgeDismissedUntil: todayStr(d) });
+        await refresh();
+      } else {
+        const next = clone(state);
+        next.settings.backupNudgeDismissedUntil = todayStr(d);
+        setState(next);
+      }
+    } catch (err) {
+      toast(plainError(err), 'error');
+    }
   };
 
   const shareReorder = async () => {
@@ -894,14 +1435,11 @@ function Dashboard({
     const last = lastSupplierForProduct(state, productId);
     go('purchase-new', undefined, {
       supplierName: last?.supplierName || '',
-      items: [{ label: productLabel(product), qty: String(suggestedReorderQty(product)), rate: last ? String(last.rate) : '' }],
+      supplierPhone: last?.supplierPhone || '',
+      items: [{ label: productLabel(product), qty: String(suggestedReorderQty(product)), rate: isOwner && last ? String(last.rate) : '' }],
     });
   };
 
-  const copyClosing = async () => {
-    if (await copyText(dayClosingText(state, today))) toast('Day closing summary copied');
-    else toast('Could not copy summary', 'error');
-  };
 
   // ----- Simple mobile/tablet home: one glance, detail one tap deeper -----
   if (simpleHome) {
@@ -1206,32 +1744,6 @@ function Dashboard({
         </div>
       )}
 
-      {isOwner && (
-        <div className="card day-closing" id="day-closing">
-          <div className="card-head-row">
-            <h2>Day Closing — Today</h2>
-            <button className="btn secondary small" onClick={copyClosing}>Copy Summary</button>
-          </div>
-          <div className="closing-grid">
-            <div><span className="k">Sales ({closing.billsCount} bills)</span><span className="v">{fmtMoney(closing.salesTotal)}</span></div>
-            <div><span className="k">Collection</span><span className="v">{fmtMoney(closing.collectionTotal)}</span></div>
-            <div><span className="k">Expenses</span><span className="v">-{fmtMoney(closing.expensesTotal)}</span></div>
-            <div><span className="k">Purchases paid</span><span className="v">-{fmtMoney(closing.purchasesPaid)}</span></div>
-            <div className="closing-net">
-              <span className="k">Net cash movement</span>
-              <span className={`v ${closing.netCash >= 0 ? 'pos' : 'neg'}`}>{fmtMoney(closing.netCash)}</span>
-            </div>
-          </div>
-          <div className="collection-split">
-            {['Cash', 'UPI', 'Card', 'Bank Transfer'].map((mode) => (
-              <span key={mode} className="collection-chip">
-                {mode} <strong>{fmtMoney(closing.collectionByMode[mode] || 0)}</strong>
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-
       <div className="two-col">
         <div>
           <div className="card">
@@ -1266,7 +1778,7 @@ function Dashboard({
                 <span>
                   <span className="strong">{x.billNo}</span> · {x.customerName}
                   <br />
-                  <span className="muted small">{fmtDate(x.date)}{x.status === 'void' ? ' · VOID' : ''}</span>
+                  <span className="muted small">{fmtDate(x.date)}{x.status === 'void' ? ' · VOID' : ''}{x.editedAt ? ' · Edited' : ''}</span>
                 </span>
                 <span className="strong">{fmtMoney(x.total)}</span>
               </button>
@@ -1308,7 +1820,7 @@ function Dashboard({
                 <span>
                   <span className="strong">{x.supplierName}</span>
                   <br />
-                  <span className="muted small">{fmtDate(x.date)} · Bill {x.billNo}{x.status === 'void' ? ' · VOID' : ''}</span>
+                  <span className="muted small">{fmtDate(x.date)} · Bill {x.billNo}{x.status === 'void' ? ' · VOID' : ''}{x.editedAt ? ' · Edited' : ''}</span>
                 </span>
                 <span className="strong">{fmtMoney(x.total)}</span>
               </button>
@@ -1324,6 +1836,7 @@ function More({ ctx, installAvailable, onInstall }: { ctx: Ctx; installAvailable
   const { go, isOwner } = ctx;
   const items: { name: string; label: string; icon: string; sub: string; ownerOnly?: boolean }[] = [
     { name: 'sales', label: 'Sales', icon: '₹', sub: 'All sale bills' },
+    { name: 'estimates', label: 'Estimates', icon: '✧', sub: 'Quotations, convert to invoice' },
     { name: 'purchase-new', label: 'New Purchase', icon: '⇥', sub: 'Add stock purchase' },
     { name: 'expenses', label: 'Expenses', icon: '✎', sub: 'Rent, salary, transport…' },
     { name: 'customers', label: 'Customers', icon: '◉', sub: 'Customer dues' },
@@ -1366,10 +1879,11 @@ function ProductFormModal({
   product?: Product;
   onClose: () => void;
 }) {
-  const { state, isOwner, setState, toast } = ctx;
+  const { state, isOwner, setState, toast, backend, refresh } = ctx;
   const [name, setName] = useState(product?.name || '');
   const [code, setCode] = useState(product?.code || '');
-  const [category, setCategory] = useState(product?.category || '');
+  const [category, setCategory] = useState(product?.category || 'General');
+  const [newCategory, setNewCategory] = useState('');
   const [brand, setBrand] = useState(product?.brand || '');
   const [unit, setUnit] = useState(product?.unit || 'pcs');
   const [sellingPrice, setSellingPrice] = useState(product ? String(product.sellingPrice) : '');
@@ -1380,21 +1894,61 @@ function ProductFormModal({
   );
   const [error, setError] = useState('');
   const save = useSave();
-  const categories = [...new Set(state.products.map((p) => p.category).filter(Boolean))];
+  const requestId = useRef(newRequestId());
+  const categories = (() => {
+    const cats = allCategories(state);
+    const current = product?.category?.trim();
+    if (current && !cats.some((c) => c.toLowerCase() === current.toLowerCase())) return [...cats, current];
+    return cats.length ? cats : ['General'];
+  })();
+  const effectiveCategory = category === '__new' ? newCategory.trim() : category;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return setError('Product name is required');
-    if (!(num(sellingPrice) > 0)) return setError('Enter a selling price more than ₹0');
+    if (!effectiveCategory) return setError('Enter the new category name');
+    if (!isValidNumberText(sellingPrice) || !(num(sellingPrice) > 0)) return setError('Enter a selling price more than ₹0');
+    if (code.trim() && state.products.some((x) => !x.archived && x.id !== product?.id && x.code.trim().toLowerCase() === code.trim().toLowerCase())) {
+      return setError(`Product code ${code.trim()} is already used. Use a different code.`);
+    }
+    if (!product && (!isValidNumberText(openingStock) || num(openingStock) < 0)) return setError('Opening stock cannot be negative');
+    if (!product && isOwner && (!isValidNumberText(openingCost) || num(openingCost) < 0)) return setError('Opening cost cannot be negative');
+    if (!isValidNumberText(lowStockQty) || num(lowStockQty) < 0) return setError('Low-stock alert qty cannot be negative');
     setError('');
     try {
-      await save.run(() => {
-        if (product) {
+      await save.run(async () => {
+        if (backend) {
+          if (category === '__new') await backend.createCategory(effectiveCategory);
+          if (product) {
+            await backend.updateProduct(product.id, {
+              name: name.trim(),
+              code: code.trim(),
+              category: effectiveCategory,
+              brand: brand.trim(),
+              unit,
+              sellingPrice: num(sellingPrice),
+              lowStockQty: num(lowStockQty),
+            });
+          } else {
+            await backend.createProduct({
+              name: name.trim(),
+              code: code.trim(),
+              category: effectiveCategory,
+              brand: brand.trim(),
+              unit,
+              sellingPrice: num(sellingPrice),
+              openingStock: num(openingStock),
+              openingCost: isOwner ? num(openingCost) : 0,
+              lowStockQty: num(lowStockQty),
+            }, requestId.current);
+          }
+          await refresh();
+        } else if (product) {
           setState(
             updateProduct(state, product.id, {
               name: name.trim(),
               code: code.trim(),
-              category: category.trim() || 'General',
+              category: effectiveCategory,
               brand: brand.trim(),
               unit,
               sellingPrice: num(sellingPrice),
@@ -1406,7 +1960,7 @@ function ProductFormModal({
             addProduct(state, {
               name: name.trim(),
               code: code.trim(),
-              category: category.trim() || 'General',
+              category: effectiveCategory,
               brand: brand.trim(),
               unit,
               sellingPrice: num(sellingPrice),
@@ -1433,18 +1987,31 @@ function ProductFormModal({
             <input className="input input-lg" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Cement 50kg Bag" required autoFocus />
           </Field>
           <Field label="Code / SKU">
-            <input className="input" value={code} onChange={(e) => setCode(e.target.value)} placeholder="e.g. CEM-50" />
+            <input className="input" value={code} onChange={(e) => setCode(e.target.value)} placeholder="e.g. 101" />
           </Field>
           <Field label="Category">
-            <input className="input" value={category} onChange={(e) => setCategory(e.target.value)} list="cat-list" placeholder="e.g. Plumbing" />
-            <datalist id="cat-list">{categories.map((c) => <option key={c} value={c} />)}</datalist>
+            <select
+              className="input" value={category}
+              onChange={(e) => setCategory(e.target.value)} aria-label="Category"
+            >
+              {categories.map((c) => <option key={c} value={c}>{c}</option>)}
+              <option value="__new">+ Add new category…</option>
+            </select>
+            {category === '__new' && (
+              <input
+                className="input" style={{ marginTop: 8 }} value={newCategory}
+                onChange={(e) => setNewCategory(e.target.value)}
+                placeholder="New category name, e.g. Sanitary"
+                aria-label="New category name" autoFocus
+              />
+            )}
           </Field>
           <Field label="Brand">
             <input className="input" value={brand} onChange={(e) => setBrand(e.target.value)} placeholder="e.g. Supreme" />
           </Field>
           <Field label="Unit">
             <select className="input" value={unit} onChange={(e) => setUnit(e.target.value)}>
-              {UNITS.map((u) => <option key={u} value={u}>{u}</option>)}
+              {[...new Set([unit, ...UNITS])].map((u) => <option key={u} value={u}>{u}</option>)}
             </select>
           </Field>
           <Field label="Selling price" helper="Price per unit for customers">
@@ -1488,8 +2055,12 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
   const [category, setCategory] = useState('All');
   const [lowOnly, setLowOnly] = useState(initialLowOnly);
   const [showForm, setShowForm] = useState(initialAdd);
+  const [showImport, setShowImport] = useState(false);
+  const [showCategories, setShowCategories] = useState(false);
+  const [showCount, setShowCount] = useState(100);
+  const lastRates = useMemo(() => lastPurchaseRates(state), [state]);
 
-  const categories = ['All', ...new Set(state.products.filter((p) => !p.archived).map((p) => p.category))];
+  const categories = ['All', ...allCategories(state)];
   const products = state.products
     .filter((p) => !p.archived)
     .filter((p) => category === 'All' || p.category === category)
@@ -1498,7 +2069,15 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
       const q = search.trim().toLowerCase();
       return !q || p.name.toLowerCase().includes(q) || p.code.toLowerCase().includes(q) || p.brand.toLowerCase().includes(q);
     })
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .sort((a, b) => {
+      // Exact product code first when searching.
+      const q = search.trim().toLowerCase();
+      const rank = (x: Product) =>
+        q && x.code.toLowerCase() === q ? 0
+        : q && x.code.toLowerCase().startsWith(q) ? 1
+        : 2;
+      return rank(a) - rank(b) || a.name.localeCompare(b.name);
+    });
 
   return (
     <div>
@@ -1507,18 +2086,26 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
           <h1>Products / Stock</h1>
           <div className="sub">{products.length} product{products.length === 1 ? '' : 's'} shown</div>
         </div>
-        <button className="btn" onClick={() => setShowForm(true)}>+ Add Product</button>
+        <div className="btn-row">
+          {isOwner && (
+            <button className="btn secondary" onClick={() => setShowCategories(true)}>Manage Categories</button>
+          )}
+          {isOwner && (
+            <button className="btn secondary" onClick={() => setShowImport(true)}>Import Products (CSV)</button>
+          )}
+          <button className="btn" onClick={() => setShowForm(true)}>+ Add Product</button>
+        </div>
       </div>
 
       <div className="toolbar">
         <input
           className="input grow" placeholder="Search product, code or brand…"
-          value={search} onChange={(e) => setSearch(e.target.value)}
+          value={search} onChange={(e) => { setSearch(e.target.value); setShowCount(100); }}
         />
-        <select className="input" value={category} onChange={(e) => setCategory(e.target.value)} aria-label="Category">
+        <select className="input" value={category} onChange={(e) => { setCategory(e.target.value); setShowCount(100); }} aria-label="Category">
           {categories.map((c) => <option key={c} value={c}>{c === 'All' ? 'All categories' : c}</option>)}
         </select>
-        <button className={`chip${lowOnly ? ' active' : ''}`} onClick={() => setLowOnly(!lowOnly)}>
+        <button className={`chip${lowOnly ? ' active' : ''}`} onClick={() => { setLowOnly(!lowOnly); setShowCount(100); }}>
           Low stock only
         </button>
       </div>
@@ -1545,8 +2132,8 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
         />
       )}
       <div className="product-grid">
-        {products.map((p) => {
-          const lastRate = lastPurchaseRate(state, p.id);
+        {products.slice(0, showCount).map((p) => {
+          const lastRate = lastRates.get(p.id) ?? null;
           return (
             <button key={p.id} className="product-card" onClick={() => go('product', p.id)}>
               <div className="p-name">{p.name}</div>
@@ -1572,13 +2159,298 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
           );
         })}
       </div>
+      {products.length > showCount && (
+        <button className="btn secondary" style={{ marginTop: 12 }} onClick={() => setShowCount((c) => c + 200)}>
+          Show more products ({showCount} of {products.length} shown)
+        </button>
+      )}
       {showForm && <ProductFormModal ctx={ctx} onClose={() => setShowForm(false)} />}
+      {showImport && <ImportProductsModal ctx={ctx} onClose={() => setShowImport(false)} />}
+      {showCategories && <ManageCategoriesModal ctx={ctx} onClose={() => setShowCategories(false)} />}
     </div>
   );
 }
 
+function ManageCategoriesModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
+  const { state, setState, toast, confirm, backend, refresh } = ctx;
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [error, setError] = useState('');
+  const save = useSave();
+  const categories = allCategories(state);
+  const usedCount = (name: string) =>
+    state.products.filter((x) => x.category.toLowerCase() === name.toLowerCase()).length;
+
+  const doRename = async (oldName: string) => {
+    const newName = (drafts[oldName] ?? oldName).trim();
+    if (!newName) return setError('Category name cannot be empty');
+    if (newName === oldName) return setError('That is already the category name — type a different name to rename');
+    setError('');
+    try {
+      await save.run(async () => {
+        if (backend) { await backend.renameCategory(oldName, newName); await refresh(); }
+        else setState(renameCategory(state, oldName, newName));
+      });
+      toast(`Category renamed to ${newName}`);
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(err.message);
+    }
+  };
+
+  const doDelete = async (name: string) => {
+    const ok = await confirm({
+      title: `Delete category “${name}”?`,
+      message: 'Only unused categories can be deleted.',
+      confirmLabel: 'Delete Category',
+      danger: true,
+    });
+    if (!ok) return;
+    setError('');
+    try {
+      await save.run(async () => {
+        if (backend) { await backend.deleteCategory(name); await refresh(); }
+        else setState(deleteCategory(state, name));
+      });
+      toast('Category deleted');
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(err.message);
+    }
+  };
+
+  return (
+    <Modal title="Manage Categories" onClose={onClose}>
+      {error && <div className="error-box">{error}</div>}
+      <p className="muted small">Rename updates every product in that category. Delete works only when no product uses it.</p>
+      {categories.map((name) => (
+        <form key={name} className="category-row" onSubmit={(e) => { e.preventDefault(); void doRename(name); }}>
+          <span className="grow">
+            <input
+              className="input" value={drafts[name] ?? name}
+              onChange={(e) => setDrafts({ ...drafts, [name]: e.target.value })}
+              aria-label={`Category ${name}`}
+            />
+            <span className="muted small">{usedCount(name)} product(s)</span>
+          </span>
+          <button className="btn secondary small" type="submit" disabled={save.busy}>Rename</button>
+          <button className="btn danger small" type="button" onClick={() => doDelete(name)} disabled={save.busy}>Delete</button>
+        </form>
+      ))}
+      <div className="btn-row" style={{ marginTop: 14 }}>
+        <button className="btn secondary" onClick={onClose}>Close</button>
+      </div>
+    </Modal>
+  );
+}
+
+function PaymentEditModal({
+  ctx, payment, onClose,
+}: {
+  ctx: Ctx;
+  payment: State['payments'][number];
+  onClose: () => void;
+}) {
+  const { state, setState, toast, backend, refresh } = ctx;
+  const [amount, setAmount] = useState(String(payment.amount));
+  const [date, setDate] = useState(payment.date);
+  const [mode, setMode] = useState(payment.mode);
+  const [error, setError] = useState('');
+  const save = useSave();
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!(num(amount) > 0)) return setError('Enter an amount more than ₹0');
+    setError('');
+    try {
+      await save.run(async () => {
+        if (backend) {
+          await backend.updatePayment(payment.id, { amount: num(amount), date, mode });
+          await refresh();
+        } else {
+          setState(updatePayment(state, payment.id, { amount: num(amount), date, mode }));
+        }
+      });
+      toast('Payment updated — due recalculated');
+      onClose();
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(err.message);
+    }
+  };
+  return (
+    <Modal title="Edit Payment" onClose={onClose}>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <Field label="Amount">
+          <MoneyInput value={amount} onChange={setAmount} autoFocus ariaLabel="Payment amount" />
+        </Field>
+        <div className="form-grid">
+          <Field label="Payment mode">
+            <Segmented options={['Cash', 'UPI', 'Card', 'Bank Transfer']} value={mode} onChange={setMode} ariaLabel="Payment mode" />
+          </Field>
+          <DateField label="Date" value={date} onChange={setDate} />
+        </div>
+        <div className="btn-row">
+          <SaveButton phase={save.phase} label="Save Payment" />
+          <button className="btn secondary" type="button" onClick={onClose} disabled={save.busy}>Cancel</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function ImportProductsModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
+  const { state, setState, toast, backend, refresh } = ctx;
+  const [rows, setRows] = useState<ImportRow[]>([]);
+  const [fileName, setFileName] = useState('');
+  const [mode, setMode] = useState<'skip' | 'update'>('skip');
+  const [summary, setSummary] = useState<ImportSummary | null>(null);
+  const [error, setError] = useState('');
+  const fileRef = useRef<HTMLInputElement>(null);
+  const save = useSave();
+
+  const existingCodes = new Set(
+    state.products.map((x) => x.code.trim().toLowerCase()).filter(Boolean),
+  );
+  const duplicateCount = rows.filter(
+    (r) => !r.error && r.code && existingCodes.has(r.code.trim().toLowerCase()),
+  ).length;
+  const errorCount = rows.filter((r) => r.error).length;
+
+  const onFile = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const parsed = parseProductCsv(String(reader.result));
+      setRows(parsed);
+      setFileName(file.name);
+      setSummary(null);
+      setError(parsed.length === 0 ? 'No product rows found in this file. Check the template format.' : '');
+    };
+    reader.onerror = () => setError('Could not read this file.');
+    reader.readAsText(file);
+  };
+
+  const doImport = async () => {
+    setError('');
+    try {
+      const result = await save.run(async () => {
+        if (backend) {
+          const sum = await backend.importProducts(rows, mode);
+          await refresh();
+          return sum;
+        }
+        const r = importProducts(state, rows, mode);
+        setState(r.state);
+        return r.summary;
+      });
+      setSummary(result);
+      toast(`Import done · ${result.added} added, ${result.updated} updated, ${result.skipped} skipped`);
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(plainError(err));
+    }
+  };
+
+  return (
+    <Modal title="Import Products (CSV)" onClose={onClose}>
+      {error && <div className="error-box">{error}</div>}
+      <p className="muted small" style={{ marginTop: 0 }}>
+        Bring your full catalogue in one go. Columns: name, code, category,
+        brand, unit, selling price, opening stock, opening cost, low stock alert.
+      </p>
+      <div className="btn-row" style={{ marginBottom: 12 }}>
+        <button
+          className="btn secondary small" type="button"
+          onClick={() => download('rtc-hardware-product-template.csv', IMPORT_TEMPLATE)}
+        >
+          Download Template
+        </button>
+        <button className="btn secondary small" type="button" onClick={() => fileRef.current?.click()}>
+          Choose CSV File
+        </button>
+        <input
+          ref={fileRef} type="file" accept=".csv,text/csv" style={{ display: 'none' }}
+          onChange={(e) => { const f = e.target.files?.[0]; if (f) onFile(f); e.target.value = ''; }}
+        />
+        {fileName && <span className="muted small">{fileName} · {rows.length} rows</span>}
+      </div>
+
+      {rows.length > 0 && !summary && (
+        <>
+          <Field label="If product code already exists">
+            <Segmented
+              options={['Skip existing', 'Update existing']}
+              value={mode === 'skip' ? 'Skip existing' : 'Update existing'}
+              onChange={(v) => setMode(v === 'Skip existing' ? 'skip' : 'update')}
+              ariaLabel="Duplicate code handling"
+            />
+          </Field>
+          <p className="muted small">
+            {duplicateCount} duplicate code{duplicateCount === 1 ? '' : 's'} will be{' '}
+            {mode === 'skip' ? 'skipped' : 'updated (details overwritten, stock set to opening stock)'}.
+            {errorCount > 0 ? ` ${errorCount} row${errorCount === 1 ? '' : 's'} have errors and will not import.` : ''}
+          </p>
+          <div className="table-wrap import-preview">
+            <table>
+              <thead>
+                <tr><th>Row</th><th>Code</th><th>Name</th><th>Category</th><th className="num">Price</th><th className="num">Stock</th><th>Status</th></tr>
+              </thead>
+              <tbody>
+                {rows.slice(0, 50).map((r) => (
+                  <tr key={r.rowNumber} className={r.error ? 'row-error' : ''}>
+                    <td>{r.rowNumber}</td>
+                    <td>{r.code || '-'}</td>
+                    <td>{r.name || '-'}</td>
+                    <td>{r.category}</td>
+                    <td className="num">{Number.isFinite(r.sellingPrice) ? fmtMoney(r.sellingPrice) : '-'}</td>
+                    <td className="num">{Number.isFinite(r.openingStock) ? r.openingStock : '-'}</td>
+                    <td>{r.error
+                      ? <span className="neg">{r.error}</span>
+                      : r.code && existingCodes.has(r.code.trim().toLowerCase())
+                        ? <span className="badge amber">duplicate code</span>
+                        : <span className="badge green">new</span>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {rows.length > 50 && <p className="muted small">Showing first 50 of {rows.length} rows. All rows will import.</p>}
+        </>
+      )}
+
+      {summary && (
+        <div className="info-box">
+          <strong>Import complete:</strong> {summary.added} added · {summary.updated} updated ·{' '}
+          {summary.skipped} skipped · {summary.errors.length} errors
+          {summary.errors.length > 0 && (
+            <ul className="import-errors">
+              {summary.errors.slice(0, 20).map((e, i) => (
+                <li key={i}>Row {e.rowNumber}{e.name ? ` (${e.name})` : ''}: {e.error}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      <div className="btn-row">
+        {summary ? (
+          <button className="btn" onClick={onClose}>Done</button>
+        ) : (
+          <>
+            <SaveButton
+              phase={save.phase}
+              label={rows.length ? `Import ${rows.length} Products` : 'Choose a file first'}
+              type="button" onClick={doImport}
+              disabled={!rows.length || rows.every((r) => !!r.error)}
+            />
+            <button className="btn secondary" type="button" onClick={onClose} disabled={save.busy}>Cancel</button>
+          </>
+        )}
+      </div>
+      {!summary && rows.length === 0 && (
+        <p className="muted small">Choose a CSV file to preview it here before importing.</p>
+      )}
+    </Modal>
+  );
+}
+
 function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
-  const { state, isOwner, go, setState, toast, confirm } = ctx;
+  const { state, isOwner, go, setState, toast, confirm, backend, refresh } = ctx;
   const [showEdit, setShowEdit] = useState(false);
   const [adjustQty, setAdjustQty] = useState('');
   const [adjustReason, setAdjustReason] = useState('');
@@ -1595,7 +2467,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
     );
   }
 
-  const purchaseHistory = state.purchases
+  const purchaseHistory = state.purchases.filter((x) => x.status !== 'deleted')
     .filter((p) => p.items.some((i) => i.productId === product.id))
     .sort((a, b) => b.date.localeCompare(a.date))
     .flatMap((p) =>
@@ -1603,7 +2475,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
         .filter((i) => i.productId === product.id)
         .map((i) => ({ purchase: p, item: i })),
     );
-  const salesHistory = state.sales
+  const salesHistory = state.sales.filter((x) => x.status !== 'deleted')
     .filter((s) => s.items.some((i) => i.productId === product.id))
     .sort((a, b) => b.date.localeCompare(a.date))
     .flatMap((s) => s.items.filter((i) => i.productId === product.id).map((i) => ({ sale: s, item: i })));
@@ -1621,9 +2493,15 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
     const qty = num(adjustQty);
     if (!(qty > 0)) return setError('Enter adjustment qty more than 0');
     try {
-      await save.run(() =>
-        setState(adjustStock(state, product.id, sign * qty, adjustReason.trim() || (sign > 0 ? 'Stock added manually' : 'Stock removed manually'))),
-      );
+      await save.run(async () => {
+        const reason = adjustReason.trim() || (sign > 0 ? 'Stock added manually' : 'Stock removed manually');
+        if (backend) {
+          await backend.adjustStock(product.id, sign * qty, reason);
+          await refresh();
+        } else {
+          setState(adjustStock(state, product.id, sign * qty, reason));
+        }
+      });
       setAdjustQty('');
       setAdjustReason('');
       toast(sign > 0 ? `Stock added · ${product.name}` : `Stock removed · ${product.name}`);
@@ -1640,19 +2518,31 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       danger: true,
     });
     if (!ok) return;
-    setState(archiveProduct(state, product.id));
-    toast('Product removed from list');
-    go('products');
+    try {
+      await save.run(async () => {
+        if (backend) {
+          await backend.archiveProduct(product.id);
+          await refresh();
+        } else {
+          setState(archiveProduct(state, product.id));
+        }
+      });
+      toast('Product removed from list');
+      go('products');
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') toast(plainError(err), 'error');
+    }
   };
 
   const purchaseThis = () => {
     const last = lastSupplierForProduct(state, product.id);
     go('purchase-new', undefined, {
       supplierName: last?.supplierName || '',
+      supplierPhone: last?.supplierPhone || '',
       items: [{
         label: productLabel(product),
         qty: String(suggestedReorderQty(product)),
-        rate: last ? String(last.rate) : '',
+        rate: isOwner && last ? String(last.rate) : '',
       }],
     });
   };
@@ -1718,7 +2608,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       )}
 
       {isOwner && (
-        <div className="card">
+        <div className="card" data-enter-scope>
           <h2>Stock Adjustment</h2>
           <p className="muted small">Use this for damaged goods, counting mistakes or stock found in godown. Every adjustment is recorded below.</p>
           {error && <div className="error-box">{error}</div>}
@@ -1750,7 +2640,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
                 <tr><th>Date</th><th>Supplier</th><th>Bill No</th><th className="num">Qty</th>{isOwner && <th className="num">Rate</th>}{isOwner && <th className="num">Amount</th>}</tr>
               </thead>
               <tbody>
-                {purchaseHistory.map((r, i) => (
+                {purchaseHistory.slice(0, 100).map((r, i) => (
                   <tr key={i} className="clickable" onClick={() => go('purchase', r.purchase.id)}>
                     <td>{fmtDate(r.purchase.date)}{r.purchase.status === 'void' && <span className="badge red" style={{ marginLeft: 6 }}>VOID</span>}</td>
                     <td>{r.purchase.supplierName}</td>
@@ -1776,7 +2666,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
                 <tr><th>Date</th><th>Bill No</th><th>Customer</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Amount</th></tr>
               </thead>
               <tbody>
-                {salesHistory.map((r, i) => (
+                {salesHistory.slice(0, 100).map((r, i) => (
                   <tr key={i} className="clickable" onClick={() => go('sale', r.sale.id)}>
                     <td>{fmtDate(r.sale.date)}{r.sale.status === 'void' && <span className="badge red" style={{ marginLeft: 6 }}>VOID</span>}</td>
                     <td>{r.sale.billNo}</td>
@@ -1802,7 +2692,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
                 <tr><th>Date</th><th>What happened</th><th className="num">Qty</th><th className="num">Stock after</th></tr>
               </thead>
               <tbody>
-                {movements.map((m) => (
+                {movements.slice(0, 100).map((m) => (
                   <tr key={m.id}>
                     <td>{fmtDate(m.date)}</td>
                     <td>{m.ref}{m.note ? <span className="muted"> — {m.note}</span> : ''}</td>
@@ -1833,20 +2723,38 @@ const productLabel = (p: Product) => (p.code ? `${p.name} (${p.code})` : p.name)
 
 function resolveProduct(state: State, label: string): Product | undefined {
   const q = label.trim().toLowerCase();
-  return state.products.find((p) => !p.archived && productLabel(p).toLowerCase() === q)
-    || state.products.find((p) => !p.archived && p.name.toLowerCase() === q);
+  if (!q) return undefined;
+  const active = state.products.filter((p) => !p.archived);
+  const byLabel = active.find((p) => productLabel(p).toLowerCase() === q);
+  if (byLabel) return byLabel;
+  const byCode = active.filter((p) => p.code.trim().toLowerCase() === q);
+  if (byCode.length === 1) return byCode[0];
+  const byName = active.filter((p) => p.name.trim().toLowerCase() === q);
+  return byName.length === 1 ? byName[0] : undefined;
 }
 
 export interface BillPrefill {
   supplierName?: string;
+  supplierPhone?: string;
   customerName?: string;
   customerPhone?: string;
   items?: ItemRow[];
   discount?: string;
+  /** Sale form mode: invoice (default), estimate, edit invoice, edit estimate, convert. */
+  docType?: 'invoice' | 'estimate';
+  editSaleId?: string;
+  editEstimateId?: string;
+  convertEstimateId?: string;
+  editPurchaseId?: string;
+  validityDays?: string;
+  date?: string;
+  paid?: string;
+  paymentMode?: string;
+  billNo?: string;
 }
 
 function ProductPicker({
-  ctx, mode, value, onPick, onType, autoFocus, inputId,
+  ctx, mode, value, onPick, onType, autoFocus, inputId, onEnterEmpty, onAdvance,
 }: {
   ctx: Ctx;
   mode: 'purchase' | 'sale';
@@ -1855,17 +2763,15 @@ function ProductPicker({
   onType: (label: string) => void;
   autoFocus?: boolean;
   inputId: string;
+  onEnterEmpty?: () => void;
+  onAdvance?: () => void;
 }) {
   const { state, isOwner } = ctx;
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
-  const products = state.products.filter((x) => !x.archived);
   const q = value.trim().toLowerCase();
-  const matches = (q
-    ? products.filter((x) =>
-        x.name.toLowerCase().includes(q) || x.code.toLowerCase().includes(q) || x.brand.toLowerCase().includes(q))
-    : products
-  ).slice(0, 8);
+  // Exact product code first — the counter knows codes by heart.
+  const matches = searchProducts(state.products, value, 8);
 
   const pick = (prod: Product) => {
     onPick(prod);
@@ -1879,16 +2785,26 @@ function ProductPicker({
         className="input input-lg"
         value={value}
         autoFocus={autoFocus}
-        onFocus={() => setOpen(true)}
+        onFocus={() => { if (value.trim()) setOpen(true); }}
         onBlur={() => window.setTimeout(() => setOpen(false), 150)}
         onChange={(e) => { onType(e.target.value); setOpen(true); setHighlight(0); }}
+        data-enter-custom
         onKeyDown={(e) => {
           if (e.key === 'ArrowDown') { e.preventDefault(); setOpen(true); setHighlight((h) => Math.min(h + 1, matches.length - 1)); }
           else if (e.key === 'ArrowUp') { e.preventDefault(); setHighlight((h) => Math.max(h - 1, 0)); }
-          else if (e.key === 'Enter' && open && matches[highlight]) { e.preventDefault(); pick(matches[highlight]); }
+          else if (e.key === 'Enter') {
+            e.preventDefault();
+            if (e.ctrlKey || e.metaKey) {
+              const scope = e.currentTarget.closest('form, [data-enter-scope]');
+              if (scope) submitEnterScope(scope);
+            } else if (e.shiftKey) enterNavStep(e.currentTarget, -1);
+            else if (!value.trim() && onEnterEmpty) onEnterEmpty();
+            else if (matches[highlight]) pick(matches[highlight]);
+            else if (onAdvance) onAdvance();
+          }
           else if (e.key === 'Escape') setOpen(false);
         }}
-        placeholder="Search product name or code…"
+        placeholder="Type product code or name…"
         autoComplete="off"
         aria-label="Product"
       />
@@ -1932,12 +2848,16 @@ function ItemRows({
   rows,
   setRows,
   autoFocusFirst,
+  estimateMode = false,
+  originalQtyByProduct,
 }: {
   ctx: Ctx;
   mode: 'purchase' | 'sale';
   rows: ItemRow[];
   setRows: (r: ItemRow[]) => void;
   autoFocusFirst?: boolean;
+  estimateMode?: boolean;
+  originalQtyByProduct?: Record<string, number>;
 }) {
   const { state, isOwner } = ctx;
 
@@ -1949,10 +2869,23 @@ function ItemRows({
     return product.avgCost > 0 ? String(product.avgCost) : '';
   };
 
+  const focusQty = (i: number) => {
+    window.setTimeout(() => {
+      const el = document.getElementById(`item-qty-${mode}-${i}`);
+      if (el) focusEnterField(el);
+    }, 40);
+  };
+
   const pickProduct = (i: number, product: Product) => {
     setRows(rows.map((r, idx) => (idx === i
       ? { label: productLabel(product), qty: r.qty || '1', rate: defaultRateFor(product) }
       : r)));
+    focusQty(i);
+  };
+
+  const focusDiscount = () => {
+    const el = document.querySelector<HTMLElement>('[data-field="discount"]');
+    if (el) focusEnterField(el);
   };
 
   const update = (i: number, patch: Partial<ItemRow>) => {
@@ -1978,7 +2911,14 @@ function ItemRows({
         {rows.map((row, i) => {
           const product = resolveProduct(state, row.label);
           const amount = round2(num(row.qty) * num(row.rate));
-          const overStock = mode === 'sale' && product && num(row.qty) > product.stock;
+          const aggregateQty = product
+            ? rows.reduce((sum, r) => sum + (resolveProduct(state, r.label)?.id === product.id ? num(r.qty) : 0), 0)
+            : 0;
+          const availableStock = product
+            ? product.stock + (originalQtyByProduct?.[product.id] || 0)
+            : 0;
+          const overStock = mode === 'sale' && !estimateMode && product && aggregateQty > availableStock;
+          const estimateOverStock = mode === 'sale' && estimateMode && product && aggregateQty > availableStock;
           return (
             <div className="item-row" key={i}>
               <div className="field item-product">
@@ -1989,38 +2929,60 @@ function ItemRows({
                   autoFocus={autoFocusFirst && i === 0}
                   onPick={(prod) => pickProduct(i, prod)}
                   onType={(label) => update(i, { label })}
+                  onEnterEmpty={focusDiscount}
+                  onAdvance={() => focusQty(i)}
                 />
-                {product && !overStock && (
-                  <span className="field-helper">
-                    Stock available: {product.stock} {product.unit}
-                    {mode === 'sale' && product.stock <= 0 ? ' — out of stock!' : ''}
-                  </span>
-                )}
-                {overStock && (
-                  <span className="field-error">Only {product!.stock} {product!.unit} in stock — reduce qty.</span>
-                )}
-                {row.label && !product && <span className="field-error">Pick a product from the list above.</span>}
+                <span className="item-helper">
+                  {product && !overStock && !estimateOverStock && (
+                    <span className="field-helper">
+                      Stock available: {availableStock} {product.unit}
+                      {mode === 'sale' && availableStock <= 0 ? ' — out of stock!' : ''}
+                      {row.rate.trim() !== '' && num(row.rate) === 0 ? ' · Rate is ₹0 — check this is intentional.' : ''}
+                    </span>
+                  )}
+                  {estimateOverStock && (
+                    <span className="field-helper">Estimate qty is more than current stock ({availableStock} {product!.unit}) — stock is not deducted for estimates.</span>
+                  )}
+                  {overStock && (
+                    <span className="field-error">Only {availableStock} {product!.unit} available in total — reduce qty.</span>
+                  )}
+                  {row.label && !product && <span className="field-error">Pick a product from the list above.</span>}
+                </span>
               </div>
               <div className="field item-qty">
                 <label>Qty{product ? ` (${product.unit})` : ''}</label>
                 <span className="qty-stepper">
                   <button type="button" aria-label="Decrease qty" onClick={() => stepQty(i, -1)}>−</button>
                   <input
+                    id={`item-qty-${mode}-${i}`}
                     className="input" type="number" min="0" step="any" inputMode="decimal"
                     value={row.qty} onChange={(e) => update(i, { qty: e.target.value })} placeholder="0"
                     aria-label="Quantity"
-                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addRow(); } }}
                   />
                   <button type="button" aria-label="Increase qty" onClick={() => stepQty(i, 1)}>+</button>
                 </span>
               </div>
               <div className="field item-rate">
                 <label>Rate</label>
-                <MoneyInput value={row.rate} onChange={(v) => update(i, { rate: v })} ariaLabel="Rate" />
+                <MoneyInput
+                  value={row.rate} onChange={(v) => update(i, { rate: v })} ariaLabel="Rate"
+                  inputId={`item-rate-${mode}-${i}`}
+                  enterCustom={i === rows.length - 1}
+                  onKeyDown={i === rows.length - 1 ? (e) => {
+                    if (e.key !== 'Enter') return;
+                    e.preventDefault();
+                    if (e.ctrlKey || e.metaKey) {
+                      const scope = e.currentTarget.closest('form, [data-enter-scope]');
+                      if (scope) submitEnterScope(scope);
+                    } else if (e.shiftKey) enterNavStep(e.currentTarget, -1);
+                    else if (row.label.trim()) addRow();
+                    else focusDiscount();
+                  } : undefined}
+                />
               </div>
               <div className="item-amount">
                 <span className="item-amount-label">Amount</span>
-                {fmtMoney(amount)}
+                <span className="item-amount-value">{fmtMoney(amount)}</span>
               </div>
               <button
                 type="button" className="remove-btn" aria-label="Remove item"
@@ -2035,7 +2997,7 @@ function ItemRows({
       <button type="button" className="btn secondary" onClick={() => addRow()}>
         + Add Item
       </button>
-      <span className="muted small" style={{ marginLeft: 10 }}>Tip: press Enter in Qty to add the next item.</span>
+      <span className="muted small" style={{ marginLeft: 10 }}>Enter moves to the next field. Rate + Enter adds the next item; Enter on an empty item goes to Discount.</span>
     </div>
   );
 }
@@ -2046,6 +3008,8 @@ function rowsToItems(ctx: Ctx, rows: ItemRow[]): { productId: string; qty: numbe
   return filled.map((r) => {
     const product = resolveProduct(ctx.state, r.label);
     if (!product) throw new Error(`Select a product from the list (you typed "${r.label}")`);
+    if (!isValidNumberText(r.qty) || !(num(r.qty) > 0)) throw new Error(`Enter qty more than 0 for ${product.name}`);
+    if (!isValidNumberText(r.rate) || num(r.rate) < 0) throw new Error(`Enter a valid rate for ${product.name}`);
     return { productId: product.id, qty: num(r.qty), rate: num(r.rate) };
   });
 }
@@ -2056,12 +3020,16 @@ function TotalsBox({
   setDiscount,
   paid,
   setPaid,
+  hidePaid = false,
+  totalLabel = 'Total',
 }: {
   subtotal: number;
   discount: string;
   setDiscount: (v: string) => void;
   paid: string;
   setPaid: (v: string) => void;
+  hidePaid?: boolean;
+  totalLabel?: string;
 }) {
   const [discMode, setDiscMode] = useState<'rs' | 'pct'>('rs');
   const [discText, setDiscText] = useState(discount);
@@ -2076,9 +3044,17 @@ function TotalsBox({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [subtotal, discMode, discText]);
 
+  useEffect(() => {
+    if (discMode === 'rs' && document.activeElement?.getAttribute('data-field') !== 'discount') {
+      setDiscText(discount);
+    }
+  }, [discount, discMode]);
+
   const onDiscChange = (v: string) => {
     setDiscText(v);
-    setDiscount(v === '' ? '' : String(discountAmount(subtotal, num(v), discMode)));
+    if (v === '') setDiscount('');
+    else if (discMode === 'pct') setDiscount(String(discountAmount(subtotal, num(v), 'pct')));
+    else setDiscount(String(num(v)));
   };
 
   const switchMode = (mode: 'rs' | 'pct') => {
@@ -2103,12 +3079,12 @@ function TotalsBox({
           </span>
         </span>
         {discMode === 'rs' ? (
-          <MoneyInput value={discText} onChange={onDiscChange} ariaLabel="Discount in rupees" />
+          <MoneyInput value={discText} onChange={onDiscChange} ariaLabel="Discount in rupees" dataField="discount" />
         ) : (
           <span className="input-wrap totals-input">
             <input
               className="input has-suffix" type="number" min="0" max="100" step="any" inputMode="decimal"
-              value={discText} onChange={(e) => onDiscChange(e.target.value)} placeholder="0" aria-label="Discount percent"
+              value={discText} onChange={(e) => onDiscChange(e.target.value)} placeholder="0" aria-label="Discount percent" data-field="discount"
             />
             <span className="input-suffix">%</span>
           </span>
@@ -2117,20 +3093,30 @@ function TotalsBox({
       {discMode === 'pct' && num(discount) > 0 && (
         <div className="t-row muted small"><span>Discount amount</span><span>-{fmtMoney(num(discount))}</span></div>
       )}
-      <div className="t-row grand"><span>Total</span><span>{fmtMoney(total)}</span></div>
+      {num(discount) > subtotal && (
+        <div className="field-error">Discount is more than the subtotal — reduce the discount.</div>
+      )}
+      <div className="t-row grand"><span>{totalLabel}</span><span>{fmtMoney(total)}</span></div>
+      {!hidePaid && (
+      <>
       <div className="t-row">
         <span>Paid now</span>
-        <MoneyInput value={paid} onChange={setPaid} ariaLabel="Paid now" />
+        <MoneyInput value={paid} onChange={setPaid} ariaLabel="Paid now" dataField="paid" />
       </div>
       <div className="paid-quick">
         <button type="button" className="mini-chip" onClick={() => setPaid(String(total))}>Full</button>
         <button type="button" className="mini-chip" onClick={() => setPaid(String(round2(total / 2)))}>Half</button>
         <button type="button" className="mini-chip" onClick={() => setPaid('')}>Clear</button>
       </div>
+      {num(paid) > total && (
+        <div className="field-error">Paid is more than the total — return {fmtMoney(round2(num(paid) - total))} as change and enter only the bill total.</div>
+      )}
       <div className="t-row">
         <span>Due</span>
         <span className={due > 0 ? 'neg strong' : 'pos strong'}>{due > 0 ? fmtMoney(due) : 'Fully paid ✓'}</span>
       </div>
+      </>
+      )}
     </div>
   );
 }
@@ -2148,7 +3134,7 @@ function PaymentModal({
   bill?: { id: string; billNo: string; due: number };
   onClose: () => void;
 }) {
-  const { state, setState, toast } = ctx;
+  const { state, setState, toast, backend, refresh } = ctx;
   const summary = partySummaries(state, partyType).find((x) => x.party.id === party.id);
   const maxDue = bill ? bill.due : summary?.due || 0;
   const [amount, setAmount] = useState(String(maxDue || ''));
@@ -2156,23 +3142,34 @@ function PaymentModal({
   const [date, setDate] = useState(todayStr());
   const [error, setError] = useState('');
   const save = useSave();
+  const requestId = useRef(newRequestId());
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isValidNumberText(amount) || !(num(amount) > 0)) return setError('Enter an amount more than ₹0');
+    if (num(amount) > maxDue) return setError(`Amount cannot be more than the due ${fmtMoney(maxDue)}`);
     setError('');
     try {
-      await save.run(() =>
-        setState(
-          recordPayment(state, {
-            partyType,
-            partyId: party.id,
-            amount: num(amount),
-            mode,
-            date,
+      await save.run(async () => {
+        if (backend) {
+          await backend.recordPayment({
+            partyType, partyId: party.id, amount: num(amount), mode, date,
             billId: bill?.id,
-          }),
-        ),
-      );
+          }, requestId.current);
+          await refresh();
+        } else {
+          setState(
+            recordPayment(state, {
+              partyType,
+              partyId: party.id,
+              amount: num(amount),
+              mode,
+              date,
+              billId: bill?.id,
+            }),
+          );
+        }
+      });
       toast(partyType === 'supplier' ? `Payment recorded · ${party.name}` : `Payment received · ${party.name}`);
       onClose();
     } catch (err) {
@@ -2211,17 +3208,47 @@ function PaymentModal({
 }
 
 function BillPayments({ ctx, billId }: { ctx: Ctx; billId: string }) {
-  const payments = ctx.state.payments.filter((p) => p.billId === billId);
+  const { state, isOwner, setState, toast, confirm, backend, refresh } = ctx;
+  const [editing, setEditing] = useState<State['payments'][number] | null>(null);
+  const save = useSave();
+  const payments = state.payments.filter((p) => p.billId === billId);
   if (payments.length === 0) return null;
+  const doDelete = async (payment: State['payments'][number]) => {
+    const ok = await confirm({
+      title: `Delete payment of ${fmtMoney(payment.amount)}?`,
+      message: 'The due amount on this bill will increase again.',
+      confirmLabel: 'Delete Payment',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await save.run(async () => {
+        if (backend) { await backend.deletePayment(payment.id); await refresh(); }
+        else setState(deletePayment(state, payment.id));
+      });
+      toast('Payment deleted — due updated');
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') toast(err.message, 'error');
+    }
+  };
   return (
     <div className="card">
       <h2>Payments for this bill</h2>
-      {payments.map((p) => (
+      {payments.slice(0, 100).map((p) => (
         <div key={p.id} className="list-row">
           <span>{fmtDate(p.date)} · {p.mode}{p.note ? ` · ${p.note}` : ''}</span>
-          <span className="strong">{fmtMoney(p.amount)}</span>
+          <span className="row-actions">
+            <span className="strong">{fmtMoney(p.amount)}</span>
+            {isOwner && (
+              <>
+                <button className="btn secondary small" onClick={() => setEditing(p)}>Edit</button>
+                <button className="btn danger small" onClick={() => doDelete(p)} disabled={save.busy}>Delete</button>
+              </>
+            )}
+          </span>
         </div>
       ))}
+      {editing && <PaymentEditModal ctx={ctx} payment={editing} onClose={() => setEditing(null)} />}
     </div>
   );
 }
@@ -2233,7 +3260,10 @@ function Purchases({ ctx }: { ctx: Ctx }) {
   const [search, setSearch] = useState('');
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
+  const [showCount, setShowCount] = useState(100);
+  const dateError = from && to && from > to ? 'From date is after To date — fix the dates to see bills.' : '';
   const purchases = [...state.purchases]
+    .filter((p) => p.status !== 'deleted')
     .sort((a, b) => b.date.localeCompare(a.date))
     .filter((p) => !from || p.date >= from)
     .filter((p) => !to || p.date <= to)
@@ -2256,13 +3286,15 @@ function Purchases({ ctx }: { ctx: Ctx }) {
         <input className="input" type="date" value={from} onChange={(e) => setFrom(e.target.value)} aria-label="From date" />
         <input className="input" type="date" value={to} onChange={(e) => setTo(e.target.value)} aria-label="To date" />
       </div>
-      {purchases.length === 0 && (
+      {dateError && <div className="error-box">{dateError}</div>}
+      {purchases.length > showCount && <button className="btn secondary" onClick={() => setShowCount((c) => c + 200)}>Show more purchases ({showCount} of {purchases.length})</button>}
+      {purchases.length === 0 && !dateError && (
         <EmptyState icon="⇤" title="No purchases found" sub="Stock you buy from suppliers will appear here."
           actionLabel="+ New Purchase" onAction={() => go('purchase-new')} />
       )}
       {purchases.length > 0 && (
         <div className="card" style={{ padding: '4px 16px' }}>
-          {purchases.map((p) => {
+          {purchases.slice(0, showCount).map((p) => {
             const due = billDue(state, p);
             return (
               <button key={p.id} className="list-row" onClick={() => go('purchase', p.id)}>
@@ -2271,7 +3303,7 @@ function Purchases({ ctx }: { ctx: Ctx }) {
                   <DueBadge total={p.total} due={due} status={p.status} />
                   <br />
                   <span className="muted small">
-                    {fmtDate(p.date)} · Bill {p.billNo} · {p.items.length} item{p.items.length === 1 ? '' : 's'}
+                    {fmtDate(p.date)} · Bill {p.billNo} · {p.items.length} item{p.items.length === 1 ? '' : 's'}{p.editedAt ? ' · Edited' : ''}
                   </span>
                 </span>
                 <span className="strong">{fmtMoney(p.total)}</span>
@@ -2285,19 +3317,43 @@ function Purchases({ ctx }: { ctx: Ctx }) {
 }
 
 function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
-  const { state, user, setState, go, toast } = ctx;
-  const [supplierName, setSupplierName] = useState(prefill?.supplierName || '');
-  const [supplierPhone, setSupplierPhone] = useState('');
-  const [date, setDate] = useState(todayStr());
-  const [billNo, setBillNo] = useState('');
+  const { state, user, setState, go, toast, backend, refresh } = ctx;
+  const draftKey = 'rtc-draft-purchase';
+  const draft = !prefill ? loadDraft<any>(draftKey) : null;
+  const [supplierName, setSupplierName] = useState(prefill?.supplierName || draft?.supplierName || '');
+  const [supplierPhone, setSupplierPhone] = useState(prefill?.supplierPhone || draft?.supplierPhone || '');
+  const knownSupplier = findPartyByPhone(state, 'supplier', supplierPhone);
+  const supplierDue = knownSupplier ? partyDue(state, 'supplier', knownSupplier.id) : 0;
+  const autoNameRef = useRef('');
+  const onSupplierPhone = (v: string) => {
+    setSupplierPhone(v);
+    const found = findPartyByPhone(state, 'supplier', v);
+    if (found) {
+      const nm = found.name === found.phone ? '' : found.name;
+      autoNameRef.current = nm;
+      setSupplierName(nm);
+    } else if (supplierName === autoNameRef.current) {
+      autoNameRef.current = '';
+      setSupplierName('');
+    }
+  };
+  const [date, setDate] = useState(prefill?.date || draft?.date || todayStr());
+  const [billNo, setBillNo] = useState(prefill?.billNo || draft?.billNo || '');
+  const editPurchase = prefill?.editPurchaseId
+    ? state.purchases.find((x) => x.id === prefill.editPurchaseId)
+    : undefined;
   const [rows, setRows] = useState<ItemRow[]>(
-    prefill?.items?.length ? prefill.items : [{ label: '', qty: '', rate: '' }],
+    prefill?.items?.length ? prefill.items : draft?.rows?.length ? draft.rows : [{ label: '', qty: '', rate: '' }],
   );
-  const [discount, setDiscount] = useState(prefill?.discount || '');
-  const [paid, setPaid] = useState('');
-  const [paymentMode, setPaymentMode] = useState('Cash');
+  const [discount, setDiscount] = useState(prefill?.discount || draft?.discount || '');
+  const [paid, setPaid] = useState(prefill?.paid || draft?.paid || '');
+  const [paymentMode, setPaymentMode] = useState(prefill?.paymentMode || draft?.paymentMode || 'Cash');
   const [error, setError] = useState('');
   const save = useSave();
+  const requestId = useRef(newRequestId());
+  useEffect(() => {
+    if (!prefill) saveDraft(draftKey, { supplierName, supplierPhone, date, billNo, rows, discount, paid, paymentMode });
+  }, [supplierName, supplierPhone, date, billNo, rows, discount, paid, paymentMode, prefill]);
 
   const subtotal = round2(rows.reduce((a, r) => a + num(r.qty) * num(r.rate), 0));
   const total = round2(Math.max(subtotal - num(discount), 0));
@@ -2306,9 +3362,43 @@ function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (!normalizePartyPhone(supplierPhone)) {
+      setError('Enter the supplier mobile number (10 digits)');
+      const el = document.querySelector<HTMLElement>('[data-field="supplier-phone"]');
+      if (el) focusEnterField(el);
+      return;
+    }
     try {
       const items = rowsToItems(ctx, rows);
-      const purchase = await save.run(() => {
+      const purchase = await save.run(async () => {
+        const paidAmount = paymentMode === 'Credit' && paid === '' ? 0 : num(paid);
+        if (backend) {
+          if (editPurchase) {
+            await backend.updatePurchase(editPurchase.id, {
+              supplierName, supplierPhone, date, billNo, items,
+              discount: num(discount), paid: paidAmount, paymentMode,
+            });
+            await refresh();
+            return { id: editPurchase.id, supplierName: supplierName.trim() || supplierPhone };
+          }
+          const id = await backend.createPurchase({
+            supplierName, supplierPhone, date, billNo, items,
+            discount: num(discount), paid: paidAmount, paymentMode,
+          }, requestId.current);
+          await refresh();
+          return { id, supplierName: supplierName.trim() || supplierPhone };
+        }
+        if (editPurchase) {
+          const next = updatePurchase(state, editPurchase.id, {
+            supplierName, supplierPhone, date, billNo, items,
+            discount: num(discount), paid: paidAmount, paymentMode,
+            createdBy: user.username,
+          });
+          setState(next);
+          const updated = next.purchases.find((x) => x.id === editPurchase.id);
+          if (!updated) throw new Error('Purchase saved but could not be loaded.');
+          return updated;
+        }
         const result = addPurchase(state, {
           supplierName,
           supplierPhone,
@@ -2316,14 +3406,17 @@ function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
           billNo,
           items,
           discount: num(discount),
-          paid: paymentMode === 'Credit' && paid === '' ? 0 : num(paid),
+          paid: paidAmount,
           paymentMode,
           createdBy: user.username,
         });
         setState(result.state);
         return result.purchase;
       });
-      toast(`Purchase saved · ${purchase.supplierName} — stock updated`);
+      clearDraft(draftKey);
+      toast(editPurchase
+        ? 'Purchase updated — stock and average price recalculated'
+        : `Purchase saved · ${purchase.supplierName} — stock updated`);
       go('purchase', purchase.id);
     } catch (err) {
       if (err instanceof Error && err.message !== '__busy__') setError(err.message);
@@ -2335,7 +3428,7 @@ function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
       <button className="back-link" onClick={() => go('purchases')}>← Purchases</button>
       <div className="page-head">
         <div>
-          <h1>New Purchase</h1>
+          <h1>{editPurchase ? `Edit Purchase ${editPurchase.billNo}` : 'New Purchase'}</h1>
           <div className="sub">Stock and average purchase price update automatically.</div>
         </div>
       </div>
@@ -2344,14 +3437,23 @@ function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
         <div className="card">
           <h2>Supplier &amp; Bill</h2>
           <div className="form-grid">
-            <Field label="Supplier name" hint="type new name to add supplier">
-              <input className="input input-lg" list="supplier-list" value={supplierName} onChange={(e) => setSupplierName(e.target.value)} placeholder="e.g. Patel Building Materials" required autoFocus={!prefill?.items?.length} />
-              <datalist id="supplier-list">
-                {state.suppliers.map((x) => <option key={x.id} value={x.name} />)}
-              </datalist>
+            <Field
+              label="Supplier mobile number" hint="required"
+              helper={knownSupplier
+                ? `Existing supplier${supplierDue > 0 ? ` · ${fmtMoney(supplierDue)} due to pay` : ' · no dues'}`
+                : supplierPhone && normalizePartyPhone(supplierPhone)
+                  ? 'New supplier — will be saved with this number'
+                  : 'Supplier is identified by mobile number'}
+            >
+              <input
+                className="input input-lg" type="tel" inputMode="numeric" autoComplete="tel"
+                value={supplierPhone} onChange={(e) => onSupplierPhone(e.target.value)}
+                placeholder="10-digit mobile number" required data-field="supplier-phone"
+                autoFocus={!prefill?.items?.length}
+              />
             </Field>
-            <Field label="Supplier phone" hint="optional, for new supplier">
-              <input className="input" type="tel" value={supplierPhone} onChange={(e) => setSupplierPhone(e.target.value)} placeholder="Phone number" />
+            <Field label="Supplier name" hint={knownSupplier && knownSupplier.name !== knownSupplier.phone ? 'existing — edit in Suppliers to rename' : 'optional'}>
+              <input className="input input-lg" value={supplierName} readOnly={!!knownSupplier && knownSupplier.name !== knownSupplier.phone} onChange={(e) => setSupplierName(e.target.value)} placeholder="e.g. Patel Building Materials" />
             </Field>
             <DateField label="Purchase date" value={date} onChange={setDate} />
             <Field label="Supplier bill / invoice no">
@@ -2369,8 +3471,8 @@ function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
           </Field>
           <TotalsBox subtotal={subtotal} discount={discount} setDiscount={setDiscount} paid={paid} setPaid={setPaid} />
           <div className="btn-row" style={{ marginTop: 14 }}>
-            <SaveButton phase={save.phase} label="Save Purchase" />
-            <button className="btn secondary" type="button" onClick={() => go('purchases')} disabled={save.busy}>Cancel</button>
+            <SaveButton phase={save.phase} label={editPurchase ? 'Save Purchase Changes' : 'Save Purchase'} />
+            <button className="btn secondary" type="button" onClick={() => { clearDraft(draftKey); go('purchases'); }} disabled={save.busy}>Cancel</button>
           </div>
         </div>
         <div className="sticky-total-bar">
@@ -2378,7 +3480,7 @@ function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
             <span>Total <strong>{fmtMoney(total)}</strong></span>
             <span className={due > 0 ? 'neg' : 'pos'}>{due > 0 ? `Due ${fmtMoney(due)}` : 'Fully paid'}</span>
           </span>
-          <SaveButton phase={save.phase} label="Save Purchase" className="btn sticky-save" />
+          <SaveButton phase={save.phase} label={editPurchase ? 'Save Changes' : 'Save Purchase'} className="btn sticky-save" />
         </div>
       </form>
     </div>
@@ -2386,9 +3488,10 @@ function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
 }
 
 function PurchaseDetail({ ctx, id }: { ctx: Ctx; id: string }) {
-  const { state, isOwner, go, setState, toast, confirm } = ctx;
+  const { state, isOwner, go, setState, toast, confirm, backend, refresh } = ctx;
   const [showPay, setShowPay] = useState(false);
   const [error, setError] = useState('');
+  const save = useSave();
   const purchase = state.purchases.find((p) => p.id === id);
   if (!purchase) {
     return <div className="empty"><p>Purchase not found.</p><button className="btn" onClick={() => go('purchases')}>Back to Purchases</button></div>;
@@ -2396,29 +3499,55 @@ function PurchaseDetail({ ctx, id }: { ctx: Ctx; id: string }) {
   const due = billDue(state, purchase);
   const supplier = state.suppliers.find((s) => s.id === purchase.supplierId);
 
-  const doVoid = async () => {
+  const doDelete = async () => {
     const ok = await confirm({
-      title: 'Void this purchase?',
-      message: 'Stock added by this purchase will be removed and the average purchase price will be recalculated.',
-      confirmLabel: 'Void Purchase',
+      title: 'Delete this purchase?',
+      message: 'Delete = remove this purchase, take its stock back out and recalculate average price. If some stock is already sold, delete will be blocked.',
+      confirmLabel: 'Delete Purchase',
       danger: true,
     });
     if (!ok) return;
     setError('');
     try {
-      setState(voidPurchase(state, purchase.id));
-      toast('Purchase voided — stock reversed');
+      await save.run(async () => {
+        if (backend) {
+          await backend.deletePurchase(purchase.id);
+          await refresh();
+        } else {
+          setState(deletePurchase(state, purchase.id));
+        }
+      });
+      toast('Purchase deleted — stock reversed');
+      go('purchases');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not void purchase');
+      if (err instanceof Error && err.message !== '__busy__') setError(err.message);
     }
+  };
+
+  const doEdit = () => {
+    go('purchase-new', undefined, {
+      editPurchaseId: purchase.id,
+      supplierName: purchase.supplierName === supplier?.phone ? '' : purchase.supplierName,
+      supplierPhone: supplier?.phone || '',
+      date: purchase.date,
+      billNo: purchase.billNo,
+      paid: String(purchase.paid),
+      paymentMode: purchase.paymentMode,
+      items: purchase.items.map((it) => {
+        const prod = state.products.find((x) => x.id === it.productId);
+        return { label: prod ? productLabel(prod) : it.productName, qty: String(it.qty), rate: String(it.rate) };
+      }),
+      discount: purchase.discount ? String(purchase.discount) : '',
+    } satisfies BillPrefill);
   };
 
   const repeat = () => {
     go('purchase-new', undefined, {
       supplierName: purchase.supplierName,
+      supplierPhone: supplier?.phone || '',
       items: purchase.items.map((it) => {
         const prod = state.products.find((x) => x.id === it.productId);
-        return { label: prod ? productLabel(prod) : it.productName, qty: String(it.qty), rate: String(it.rate) };
+        return { label: prod ? productLabel(prod) : it.productName, qty: String(it.qty), rate: isOwner ? String(it.rate) : '' };
       }),
       discount: purchase.discount ? String(purchase.discount) : '',
     } satisfies BillPrefill);
@@ -2429,13 +3558,14 @@ function PurchaseDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       <button className="back-link" onClick={() => go('purchases')}>← Purchases</button>
       <div className="page-head">
         <div>
-          <h1>{purchase.supplierName} {purchase.status === 'void' && <span className="badge red">VOID</span>}</h1>
+          <h1>{purchase.supplierName} {purchase.status === 'void' && <span className="badge red">VOID</span>}{purchase.status === 'deleted' && <span className="badge red">DELETED</span>}{purchase.editedAt && <span className="badge amber">Edited</span>}</h1>
           <div className="sub">{fmtDate(purchase.date)} · Supplier bill {purchase.billNo} · Entered by {purchase.createdBy}</div>
         </div>
         <div className="btn-row">
-          {due > 0 && supplier && <button className="btn" onClick={() => setShowPay(true)}>Pay Supplier</button>}
+          {due > 0 && supplier && purchase.status === 'active' && <button className="btn" onClick={() => setShowPay(true)}>Pay Supplier</button>}
           <button className="btn secondary" onClick={repeat}>↻ Repeat Purchase</button>
-          {isOwner && purchase.status === 'active' && <button className="btn danger" onClick={doVoid}>Void Purchase</button>}
+          {isOwner && purchase.status === 'active' && <button className="btn secondary" onClick={doEdit}>Edit Purchase</button>}
+          {isOwner && purchase.status === 'active' && <button className="btn danger" onClick={doDelete} disabled={save.busy}>Delete Purchase</button>}
         </div>
       </div>
       {error && <div className="error-box">{error}</div>}
@@ -2485,6 +3615,7 @@ function invoiceNode(state: State, sale: Sale, size: ReceiptSize = 'a4'): ReactN
         {cfg.phone && <div>Phone: {cfg.phone}</div>}
         {cfg.gstin && <div>GSTIN: {cfg.gstin}</div>}
       </div>
+      {sale.status !== 'active' && <div className="print-status">{sale.status.toUpperCase()}</div>}
       <div className="inv-meta">
         <span><strong>Bill No:</strong> {sale.billNo}</span>
         <span><strong>Date:</strong> {fmtDate(sale.date)}</span>
@@ -2521,12 +3652,351 @@ function invoiceNode(state: State, sale: Sale, size: ReceiptSize = 'a4'): ReactN
   );
 }
 
+function estimateNode(state: State, estimate: Estimate, size: ReceiptSize = 'a4'): ReactNode {
+  const cfg = state.settings;
+  const thermal = size !== 'a4';
+  return (
+    <div className={`invoice receipt-${size}`}>
+      <div className="inv-head">
+        <h1>{cfg.shopName}</h1>
+        {cfg.address && <div>{cfg.address}</div>}
+        {cfg.phone && <div>Phone: {cfg.phone}</div>}
+        {cfg.gstin && <div>GSTIN: {cfg.gstin}</div>}
+      </div>
+      <div className="inv-doc-title">ESTIMATE</div>
+      <div className="inv-meta">
+        <span><strong>Estimate No:</strong> {estimate.estimateNo}</span>
+        <span><strong>Date:</strong> {fmtDate(estimate.date)}</span>
+      </div>
+      <div style={{ marginBottom: 12 }}>
+        <strong>Customer:</strong> {estimate.customerName}
+        {estimate.customerPhone ? ` · ${estimate.customerPhone}` : ''}
+      </div>
+      <table>
+        <thead>
+          <tr>{!thermal && <th>#</th>}<th>Item</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Amount</th></tr>
+        </thead>
+        <tbody>
+          {estimate.items.map((it, i) => (
+            <tr key={i}>
+              {!thermal && <td>{i + 1}</td>}
+              <td>{it.productName}</td>
+              <td className="num">{it.qty}</td>
+              <td className="num">{fmtMoney(it.rate)}</td>
+              <td className="num">{fmtMoney(it.amount)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="inv-totals">
+        <div className="t-row"><span>Subtotal</span><span>{fmtMoney(estimate.subtotal)}</span></div>
+        {estimate.discount > 0 && <div className="t-row"><span>Discount</span><span>-{fmtMoney(estimate.discount)}</span></div>}
+        <div className="t-row" style={{ fontWeight: 800, fontSize: 16 }}><span>Estimate Total</span><span>{fmtMoney(estimate.total)}</span></div>
+      </div>
+      <div className="inv-foot">
+        This is an estimate, not a bill. Valid for {estimate.validityDays} day(s) from {fmtDate(estimate.date)}.
+      </div>
+    </div>
+  );
+}
+
+function Estimates({ ctx }: { ctx: Ctx }) {
+  const { state, go } = ctx;
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<'all' | 'open' | 'converted' | 'expired' | 'cancelled'>('all');
+  const q = query.trim().toLowerCase();
+  const estimates = [...(state.estimates || [])]
+    .sort((a, b) => b.date.localeCompare(a.date) || b.estimateNo.localeCompare(a.estimateNo))
+    .filter((e) => filter === 'all' || estimateStatus(e) === filter)
+    .filter((e) => !q
+      || e.estimateNo.toLowerCase().includes(q)
+      || e.customerName.toLowerCase().includes(q)
+      || e.customerPhone.includes(q.replace(/\D/g, '') || q));
+  return (
+    <div>
+      <div className="page-head">
+        <div>
+          <h1>Estimates</h1>
+          <div className="sub">Quotations — no stock or dues change until converted to an invoice.</div>
+        </div>
+        <button
+          className="btn"
+          onClick={() => go('sale-new', undefined, { docType: 'estimate' })}
+        >
+          + New Estimate
+        </button>
+      </div>
+      <div className="card">
+        <input
+          className="input input-lg" value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Search by mobile number, name or EST number…"
+          aria-label="Search estimates"
+        />
+        <div className="chip-row" style={{ marginTop: 12 }}>
+          {([
+            ['all', 'All'], ['open', 'Open'], ['converted', 'Converted'],
+            ['expired', 'Expired'], ['cancelled', 'Cancelled'],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value} type="button"
+              className={`chip${filter === value ? ' active' : ''}`}
+              onClick={() => setFilter(value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      {estimates.length === 0 ? (
+        <div className="empty card">
+          <p>No estimates found.</p>
+          <button className="btn" onClick={() => go('sale-new', undefined, { docType: 'estimate' })}>
+            Create estimate
+          </button>
+        </div>
+      ) : (
+        <div className="card list-card">
+          {estimates.slice(0, 100).map((e) => {
+            const status = estimateStatus(e);
+            const age = estimateAgeDays(e);
+            return (
+              <button key={e.id} className="list-row" onClick={() => go('estimate', e.id)}>
+                <span className="list-main">
+                  <strong>{e.estimateNo} · {e.customerName}</strong>
+                  <span className="muted small">
+                    {e.customerPhone} · {fmtDate(e.date)} · {age === 0 ? 'today' : `${age} day(s) old`}
+                    {e.convertedBillNo ? ` · Invoice ${e.convertedBillNo}` : ''}
+                  </span>
+                </span>
+                <span className="list-side">
+                  <strong>{fmtMoney(e.total)}</strong>
+                  <span className={`badge status-${status}`}>
+                    {status[0].toUpperCase() + status.slice(1)}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EstimateDetail({ ctx, id }: { ctx: Ctx; id: string }) {
+  const { state, isOwner, go, setState, toast, printDoc, confirm, backend, refresh } = ctx;
+  const [error, setError] = useState('');
+  const [receiptSize, setReceiptSize] = useState<ReceiptSize>(state.settings.receiptSize || 'a4');
+  const save = useSave();
+  const estimate = (state.estimates || []).find((e) => e.id === id);
+  if (!estimate) {
+    return <div className="empty"><p>Estimate not found.</p><button className="btn" onClick={() => go('estimates')}>Back to Estimates</button></div>;
+  }
+  const status = estimateStatus(estimate);
+  const age = estimateAgeDays(estimate);
+  const shareText = estimateShareText(state, estimate);
+  const waLink = whatsappLink(estimate.customerPhone, shareText);
+  const canConvert = estimate.status === 'open';
+  const canEdit = estimate.status === 'open';
+
+  const doCancel = async () => {
+    const ok = await confirm({
+      title: `Cancel estimate ${estimate.estimateNo}?`,
+      message: 'The estimate will be marked cancelled. Stock and dues are not affected.',
+      confirmLabel: 'Cancel Estimate',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await save.run(async () => {
+        if (backend) { await backend.cancelEstimate(estimate.id); await refresh(); }
+        else setState(cancelEstimate(state, estimate.id));
+      });
+      toast('Estimate cancelled');
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(err.message);
+    }
+  };
+
+  const doDelete = async () => {
+    const ok = await confirm({
+      title: `Delete estimate ${estimate.estimateNo}?`,
+      message: 'This estimate will be removed. Converted estimates cannot be deleted.',
+      confirmLabel: 'Delete Estimate',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await save.run(async () => {
+        if (backend) { await backend.deleteEstimate(estimate.id); await refresh(); }
+        else setState(deleteEstimate(state, estimate.id));
+      });
+      toast('Estimate deleted');
+      go('estimates');
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(err.message);
+    }
+  };
+
+  const copyText = async () => {
+    try {
+      await navigator.clipboard.writeText(shareText);
+      toast('Estimate text copied');
+    } catch {
+      toast('Could not copy on this device', 'error');
+    }
+  };
+
+  return (
+    <div>
+      <button className="back-link" onClick={() => go('estimates')}>← Estimates</button>
+      <div className="page-head">
+        <div>
+          <h1>Estimate {estimate.estimateNo}</h1>
+          <div className="sub">
+            {fmtDate(estimate.date)} · {age === 0 ? 'today' : `${age} day(s) old`}
+            {' · '}valid {estimate.validityDays} day(s)
+            {estimate.editedAt ? ' · Edited' : ''}
+          </div>
+        </div>
+        <span className={`badge status-${status}`}>
+          {status[0].toUpperCase() + status.slice(1)}
+        </span>
+      </div>
+      {error && <div className="error-box">{error}</div>}
+      <div className="card">
+        <div className="detail-grid">
+          <div><span className="muted small">Customer</span><strong>{estimate.customerName}</strong></div>
+          <div><span className="muted small">Mobile</span><strong>{estimate.customerPhone}</strong></div>
+          <div><span className="muted small">Created by</span><strong>{estimate.createdBy || '—'}</strong></div>
+          {estimate.convertedBillNo && (
+            <div>
+              <span className="muted small">Converted invoice</span>
+              <button
+                className="link-button"
+                onClick={() => estimate.convertedSaleId && go('sale', estimate.convertedSaleId)}
+              >
+                {estimate.convertedBillNo}
+                {estimate.conversionBasis ? ` (${estimate.conversionBasis} rates)` : ''}
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="table-wrap" style={{ marginTop: 14 }}>
+          <table className="table">
+            <thead><tr><th>Item</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Amount</th></tr></thead>
+            <tbody>
+              {estimate.items.map((it, i) => (
+                <tr key={i}>
+                  <td>{it.productName}</td>
+                  <td className="num">{fmtQty(it.qty)}</td>
+                  <td className="num">{fmtMoney(it.rate)}</td>
+                  <td className="num">{fmtMoney(it.amount)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="totals" style={{ marginTop: 12 }}>
+          <div className="t-row"><span>Subtotal</span><span>{fmtMoney(estimate.subtotal)}</span></div>
+          {estimate.discount > 0 && <div className="t-row"><span>Discount</span><span>-{fmtMoney(estimate.discount)}</span></div>}
+          <div className="t-row grand"><span>Estimate total</span><span>{fmtMoney(estimate.total)}</span></div>
+        </div>
+        <p className="muted small">This is an estimate, not a bill. Stock and dues change only after conversion.</p>
+      </div>
+
+      <div className="card">
+        <h2>Print / Share</h2>
+        <div className="form-grid">
+          <Field label="Print size">
+            <Segmented
+              options={['a4', '80mm', '58mm']} value={receiptSize}
+              onChange={(v) => setReceiptSize(v as ReceiptSize)}
+              ariaLabel="Print size"
+            />
+          </Field>
+        </div>
+        <div className="btn-row" style={{ marginTop: 12 }}>
+          <button className="btn" onClick={() => printDoc(estimateNode(state, estimate, receiptSize))}>Print Estimate</button>
+          {waLink && <a className="btn secondary" href={waLink} target="_blank" rel="noreferrer">WhatsApp Estimate</a>}
+          <button className="btn secondary" onClick={copyText}>Copy Text</button>
+        </div>
+      </div>
+
+      <div className="card">
+        <h2>Actions</h2>
+        <div className="btn-row">
+          {canConvert && (
+            <button
+              className="btn"
+              onClick={() => go('sale-new', undefined, {
+                docType: 'invoice',
+                convertEstimateId: estimate.id,
+                customerName: estimate.customerName === estimate.customerPhone ? '' : estimate.customerName,
+                customerPhone: estimate.customerPhone,
+                discount: estimate.discount ? String(estimate.discount) : '',
+                items: estimate.items.map((it) => {
+                  const product = state.products.find((x) => x.id === it.productId);
+                  return {
+                    label: product ? productLabel(product) : it.productName,
+                    qty: String(it.qty),
+                    rate: String(it.rate),
+                  };
+                }),
+              })}
+            >
+              Convert to Invoice
+            </button>
+          )}
+          {canEdit && (
+            <button
+              className="btn secondary"
+              onClick={() => go('sale-new', undefined, {
+                docType: 'estimate',
+                editEstimateId: estimate.id,
+                customerName: estimate.customerName === estimate.customerPhone ? '' : estimate.customerName,
+                customerPhone: estimate.customerPhone,
+                date: estimate.date,
+                validityDays: String(estimate.validityDays),
+                discount: estimate.discount ? String(estimate.discount) : '',
+                items: estimate.items.map((it) => {
+                  const product = state.products.find((x) => x.id === it.productId);
+                  return {
+                    label: product ? productLabel(product) : it.productName,
+                    qty: String(it.qty),
+                    rate: String(it.rate),
+                  };
+                }),
+              })}
+            >
+              Edit Estimate
+            </button>
+          )}
+          {canEdit && <button className="btn secondary" onClick={doCancel} disabled={save.busy}>Cancel Estimate</button>}
+          {isOwner && estimate.status !== 'converted' && (
+            <button className="btn danger" onClick={doDelete} disabled={save.busy}>Delete Estimate</button>
+          )}
+          {estimate.status === 'converted' && (
+            <p className="muted small" style={{ margin: 0 }}>
+              Converted estimates are kept so the invoice link stays intact.
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function Sales({ ctx }: { ctx: Ctx }) {
   const { state, go } = ctx;
   const [search, setSearch] = useState('');
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
+  const [showCount, setShowCount] = useState(100);
+  const dateError = from && to && from > to ? 'From date is after To date — fix the dates to see bills.' : '';
   const sales = [...state.sales]
+    .filter((s) => s.status !== 'deleted')
     .sort((a, b) => b.date.localeCompare(a.date) || b.billNo.localeCompare(a.billNo))
     .filter((s) => !from || s.date >= from)
     .filter((s) => !to || s.date <= to)
@@ -2549,13 +4019,15 @@ function Sales({ ctx }: { ctx: Ctx }) {
         <input className="input" type="date" value={from} onChange={(e) => setFrom(e.target.value)} aria-label="From date" />
         <input className="input" type="date" value={to} onChange={(e) => setTo(e.target.value)} aria-label="To date" />
       </div>
-      {sales.length === 0 && (
+      {dateError && <div className="error-box">{dateError}</div>}
+      {sales.length > showCount && <button className="btn secondary" onClick={() => setShowCount((c) => c + 200)}>Show more sales ({showCount} of {sales.length})</button>}
+      {sales.length === 0 && !dateError && (
         <EmptyState icon="🧾" title="No sales found" sub="Bills you make for customers will appear here."
           actionLabel="+ New Sale" onAction={() => go('sale-new')} />
       )}
       {sales.length > 0 && (
         <div className="card" style={{ padding: '4px 16px' }}>
-          {sales.map((s) => {
+          {sales.slice(0, showCount).map((s) => {
             const due = billDue(state, s);
             return (
               <button key={s.id} className="list-row" onClick={() => go('sale', s.id)}>
@@ -2564,7 +4036,7 @@ function Sales({ ctx }: { ctx: Ctx }) {
                   <DueBadge total={s.total} due={due} status={s.status} />
                   <br />
                   <span className="muted small">
-                    {fmtDate(s.date)} · {s.items.length} item{s.items.length === 1 ? '' : 's'} · {s.paymentMode}
+                    {fmtDate(s.date)} · {s.items.length} item{s.items.length === 1 ? '' : 's'} · {s.paymentMode}{s.editedAt ? ' · Edited' : ''}
                   </span>
                 </span>
                 <span className="strong">{fmtMoney(s.total)}</span>
@@ -2578,44 +4050,106 @@ function Sales({ ctx }: { ctx: Ctx }) {
 }
 
 function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
-  const { state, user, setState, go, toast, printDoc } = ctx;
-  const [customerName, setCustomerName] = useState(prefill?.customerName || '');
-  const [customerPhone, setCustomerPhone] = useState(prefill?.customerPhone || '');
-  const [date, setDate] = useState(todayStr());
-  const [rows, setRows] = useState<ItemRow[]>(
-    prefill?.items?.length ? prefill.items : [{ label: '', qty: '', rate: '' }],
+  const { state, user, setState, go, toast, printDoc, backend, refresh } = ctx;
+  const draftKey = 'rtc-draft-sale';
+  const draft = !prefill ? loadDraft<any>(draftKey) : null;
+  const [customerName, setCustomerName] = useState(prefill?.customerName || draft?.customerName || '');
+  const [customerPhone, setCustomerPhone] = useState(prefill?.customerPhone || draft?.customerPhone || '');
+  const [date, setDate] = useState(prefill?.date || draft?.date || todayStr());
+  const [docType, setDocType] = useState<'invoice' | 'estimate'>(
+    prefill?.docType || draft?.docType || 'invoice',
   );
-  const [discount, setDiscount] = useState(prefill?.discount || '');
-  const [paid, setPaid] = useState('');
-  const [paymentMode, setPaymentMode] = useState('Cash');
+  const [validityDays, setValidityDays] = useState(prefill?.validityDays || draft?.validityDays || '7');
+  const [priceBasis, setPriceBasis] = useState<'estimate' | 'current'>('estimate');
+  const convertEstimate = prefill?.convertEstimateId
+    ? (state.estimates || []).find((e) => e.id === prefill.convertEstimateId)
+    : undefined;
+  const editSale = prefill?.editSaleId
+    ? state.sales.find((x) => x.id === prefill.editSaleId)
+    : undefined;
+  const editEstimate = prefill?.editEstimateId
+    ? (state.estimates || []).find((e) => e.id === prefill.editEstimateId)
+    : undefined;
+  const rateChanges = convertEstimate
+    ? estimateRateChanges(state, convertEstimate)
+    : [];
+  const [rows, setRows] = useState<ItemRow[]>(
+    prefill?.items?.length ? prefill.items : draft?.rows?.length ? draft.rows : [{ label: '', qty: '', rate: '' }],
+  );
+  const [discount, setDiscount] = useState(prefill?.discount || draft?.discount || '');
+  const [paid, setPaid] = useState(prefill?.paid || draft?.paid || '');
+  const [paymentMode, setPaymentMode] = useState(prefill?.paymentMode || draft?.paymentMode || 'Cash');
   const [error, setError] = useState('');
   const [sku, setSku] = useState('');
   const [skuError, setSkuError] = useState('');
   const save = useSave();
+  const requestId = useRef(newRequestId());
+  useEffect(() => {
+    if (!prefill) saveDraft(draftKey, { customerName, customerPhone, date, docType, validityDays, rows, discount, paid, paymentMode });
+  }, [customerName, customerPhone, date, docType, validityDays, rows, discount, paid, paymentMode, prefill]);
 
   const subtotal = round2(rows.reduce((a, r) => a + num(r.qty) * num(r.rate), 0));
   const total = round2(Math.max(subtotal - num(discount), 0));
   const due = round2(Math.max(total - num(paid), 0));
-  const fastMoving = useMemo(() => fastMovingProducts(state, 6), [state]);
+  const estimateRatesTotal = convertEstimate
+    ? round2(Math.max(convertEstimate.subtotal - num(discount), 0))
+    : 0;
+  const currentRatesTotal = convertEstimate
+    ? round2(Math.max(
+        rateChanges.reduce((a, c) => a + c.qty * c.currentRate, 0) - num(discount),
+        0,
+      ))
+    : 0;
+  const applyPriceBasis = (basis: 'estimate' | 'current') => {
+    setPriceBasis(basis);
+    if (!convertEstimate) return;
+    setRows(rows.map((r) => {
+      const product = resolveProduct(state, r.label);
+      if (!product) return r;
+      const change = rateChanges.find((c) => c.productId === product.id);
+      if (!change) return r;
+      return {
+        ...r,
+        rate: String(basis === 'estimate' ? change.estimateRate : change.currentRate),
+      };
+    }));
+  };
   const recents = useMemo(() => recentCustomers(state, 5), [state]);
+  const knownCustomer = findPartyByPhone(state, 'customer', customerPhone);
+  const customerDue = knownCustomer ? partyDue(state, 'customer', knownCustomer.id) : 0;
+  const autoNameRef = useRef('');
+  const onCustomerPhone = (v: string) => {
+    setCustomerPhone(v);
+    const found = findPartyByPhone(state, 'customer', v);
+    if (found) {
+      const nm = found.name === found.phone ? '' : found.name;
+      autoNameRef.current = nm;
+      setCustomerName(nm);
+    } else if (customerName === autoNameRef.current) {
+      autoNameRef.current = '';
+      setCustomerName('');
+    }
+  };
 
   /** Tap-to-add: increments qty if the product is already on the bill. */
-  const tapAdd = (product: Product) => {
+  const tapAdd = (product: Product): number => {
     const label = productLabel(product);
     const existing = rows.findIndex((r) => resolveProduct(state, r.label)?.id === product.id);
     if (existing >= 0) {
       setRows(rows.map((r, i) => (i === existing ? { ...r, qty: String(num(r.qty) + 1) } : r)));
-    } else {
-      const emptyIdx = rows.findIndex((r) => !r.label.trim());
-      const newRow = { label, qty: '1', rate: String(product.sellingPrice) };
-      setRows(emptyIdx >= 0 ? rows.map((r, i) => (i === emptyIdx ? newRow : r)) : [...rows, newRow]);
+      setError('');
+      return existing;
     }
+    const emptyIdx = rows.findIndex((r) => !r.label.trim());
+    const newRow = { label, qty: '1', rate: String(product.sellingPrice) };
+    setRows(emptyIdx >= 0 ? rows.map((r, i) => (i === emptyIdx ? newRow : r)) : [...rows, newRow]);
     setError('');
+    return emptyIdx >= 0 ? emptyIdx : rows.length;
   };
 
   const skuAdd = () => {
     const code = sku.trim().toLowerCase();
-    if (!code) return;
+    if (!code) { setSkuError('Type a product code first, then press Add.'); return; }
     const product = state.products.find(
       (x) => !x.archived && (x.code.toLowerCase() === code || x.name.toLowerCase() === code),
     );
@@ -2625,29 +4159,117 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
     }
     setSkuError('');
     setSku('');
-    tapAdd(product);
+    const idx = tapAdd(product);
     toast(`${product.name} added`, 'info');
+    window.setTimeout(() => {
+      const el = document.getElementById(`item-qty-sale-${idx}`);
+      if (el) focusEnterField(el);
+    }, 40);
   };
 
   const doSave = async (andPrint: boolean) => {
     setError('');
+    if (!normalizePartyPhone(customerPhone)) {
+      setError('Enter the customer mobile number (10 digits)');
+      const el = document.querySelector<HTMLElement>('[data-field="customer-phone"]');
+      if (el) focusEnterField(el);
+      return;
+    }
     try {
       const items = rowsToItems(ctx, rows);
-      const result = await save.run(() => {
+      if (docType === 'estimate') {
+        const input = {
+          customerName, customerPhone, date,
+          validityDays: Math.max(1, Math.round(num(validityDays)) || 7),
+          items, discount: num(discount), createdBy: user.username,
+        };
+        const result = await save.run(async () => {
+          if (backend) {
+            if (editEstimate) {
+              await backend.updateEstimate(editEstimate.id, input);
+              const fresh = await refresh();
+              const estimate = (fresh.estimates || []).find((e) => e.id === editEstimate.id);
+              if (!estimate) throw new Error('Estimate saved but could not be loaded.');
+              return { state: fresh, estimate };
+            }
+            const created = await backend.createEstimate(input, requestId.current);
+            const fresh = await refresh();
+            const estimate = (fresh.estimates || []).find((e) => e.id === created.id);
+            if (!estimate) throw new Error('Estimate saved but could not be loaded. Open Estimates to see it.');
+            return { state: fresh, estimate };
+          }
+          const r = editEstimate
+            ? { state: updateEstimate(state, editEstimate.id, input),
+                estimate: undefined as Estimate | undefined }
+            : addEstimate(state, input);
+          setState(r.state);
+          const estimate = r.estimate
+            || (r.state.estimates || []).find((e) => e.id === editEstimate?.id);
+          if (!estimate) throw new Error('Estimate saved but could not be loaded.');
+          return { state: r.state, estimate };
+        });
+        clearDraft(draftKey);
+        toast(`Estimate saved · ${result.estimate.estimateNo}`);
+        go('estimate', result.estimate.id);
+        if (andPrint) printDoc(estimateNode(result.state, result.estimate, result.state.settings.receiptSize || 'a4'));
+        return;
+      }
+      const result = await save.run(async () => {
+        const paidAmount = paymentMode === 'Credit' && paid === '' ? 0 : num(paid);
+        if (backend) {
+          if (editSale) {
+            await backend.updateSale(editSale.id, {
+              customerName, customerPhone, date, items,
+              discount: num(discount), paid: paidAmount, paymentMode,
+            });
+            const fresh = await refresh();
+            const sale = fresh.sales.find((x) => x.id === editSale.id);
+            if (!sale) throw new Error('Invoice saved but could not be loaded.');
+            return { state: fresh, sale };
+          }
+          const created = await backend.createSale({
+            customerName, customerPhone, date, items,
+            discount: num(discount), paid: paidAmount, paymentMode,
+            estimateId: convertEstimate?.id,
+            priceBasis: convertEstimate ? priceBasis : undefined,
+          }, requestId.current);
+          const fresh = await refresh();
+          const sale = fresh.sales.find((x) => x.id === created.id);
+          if (!sale) throw new Error('Bill saved but could not be loaded. Open Sales to see it.');
+          return { state: fresh, sale };
+        }
+        if (editSale) {
+          const next = updateSale(state, editSale.id, {
+            customerName, customerPhone, date, items,
+            discount: num(discount), paid: paidAmount, paymentMode,
+            createdBy: user.username,
+          });
+          setState(next);
+          const sale = next.sales.find((x) => x.id === editSale.id);
+          if (!sale) throw new Error('Invoice saved but could not be loaded.');
+          return { state: next, sale };
+        }
         const r = addSale(state, {
           customerName,
           customerPhone,
           date,
           items,
           discount: num(discount),
-          paid: paymentMode === 'Credit' && paid === '' ? 0 : num(paid),
+          paid: paidAmount,
           paymentMode,
           createdBy: user.username,
+          estimateId: convertEstimate?.id,
+          priceBasis: convertEstimate ? priceBasis : undefined,
         });
         setState(r.state);
         return r;
       });
-      toast(`Sale saved · ${result.sale.billNo}`);
+      clearDraft(draftKey);
+      toast(editSale
+        ? `Invoice updated · ${result.sale.billNo}`
+        : convertEstimate
+          ? `Invoice saved · ${result.sale.billNo} · estimate converted`
+          : `Sale saved · ${result.sale.billNo}`);
       go('sale', result.sale.id);
       if (andPrint) printDoc(invoiceNode(result.state, result.sale, result.state.settings.receiptSize || 'a4'));
     } catch (err) {
@@ -2657,44 +4279,134 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
 
   return (
     <div className="bill-form-page">
-      <button className="back-link" onClick={() => go('sales')}>← Sales</button>
+      <button className="back-link" onClick={() => go(
+        docType === 'estimate' || convertEstimate ? 'estimates' : 'sales',
+      )}>
+        ← {docType === 'estimate' || convertEstimate ? 'Estimates' : 'Sales'}
+      </button>
       <div className="page-head">
         <div>
-          <h1>New Sale / Bill</h1>
-          <div className="sub">Tap fast-moving items or search — bill in seconds.</div>
+          <h1>
+            {editSale ? `Edit Invoice ${editSale.billNo}`
+              : editEstimate ? `Edit Estimate ${editEstimate.estimateNo}`
+              : convertEstimate ? `Convert ${convertEstimate.estimateNo} to Invoice`
+              : docType === 'estimate' ? 'New Estimate'
+              : 'New Sale / Bill'}
+          </h1>
+          <div className="sub">
+            {docType === 'estimate'
+              ? 'Quotation only — stock and dues do not change.'
+              : 'Enter product code, add items, save — bill in seconds.'}
+          </div>
         </div>
       </div>
+      {!editSale && !editEstimate && !convertEstimate && (
+        <div className="doc-toggle" role="group" aria-label="Document type">
+          <button
+            type="button"
+            className={docType === 'invoice' ? 'active' : ''}
+            onClick={() => setDocType('invoice')}
+          >
+            Invoice
+          </button>
+          <button
+            type="button"
+            className={docType === 'estimate' ? 'active' : ''}
+            onClick={() => setDocType('estimate')}
+          >
+            Estimate
+          </button>
+        </div>
+      )}
       <form onSubmit={(e) => { e.preventDefault(); doSave(false); }}>
         {error && <div className="error-box">{error}</div>}
 
-        <div className="card">
-          <h2>Fast-Moving Items <span className="muted small">— tap to add</span></h2>
-          <div className="fast-grid">
-            {fastMoving.map(({ product }) => {
-              const inBill = rows.find((r) => resolveProduct(state, r.label)?.id === product.id);
-              return (
-                <button key={product.id} type="button" className="fast-item" onClick={() => tapAdd(product)}>
-                  <span className="fast-name">{product.name}</span>
-                  <span className="fast-meta">
-                    {fmtMoney(product.sellingPrice)} · Stock {product.stock}
-                    {inBill && num(inBill.qty) > 0 ? <span className="fast-count">× {inBill.qty} in bill</span> : null}
+        {convertEstimate && (
+          <div className="card convert-card">
+            <h2>Rates: estimate vs today</h2>
+            <p className="muted small">
+              Estimate {convertEstimate.estimateNo} · {fmtDate(convertEstimate.date)}
+              {' · '}{estimateAgeDays(convertEstimate)} day(s) old.
+              Stock is checked when you save the invoice.
+            </p>
+            <div className="rate-change-list">
+              {rateChanges.map((c) => (
+                <div key={c.productId} className={`rate-change-row${c.changed ? ' changed' : ''}`}>
+                  <span>
+                    <strong>{c.productName}</strong>
+                    <span className="muted small"> × {fmtQty(c.qty)}</span>
                   </span>
-                </button>
-              );
-            })}
+                  <span className="rate-change-values">
+                    {c.changed ? (
+                      <>
+                        {fmtMoney(c.estimateRate)} → <strong>{fmtMoney(c.currentRate)}</strong>
+                        <span className={c.currentRate > c.estimateRate ? 'neg' : 'pos'}>
+                          {' '}({c.currentRate > c.estimateRate ? '+' : ''}
+                          {fmtMoney(round2(c.currentRate - c.estimateRate))})
+                        </span>
+                      </>
+                    ) : (
+                      <span className="muted">{fmtMoney(c.estimateRate)} · same</span>
+                    )}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div className="convert-totals">
+              <span>Estimate rates total <strong>{fmtMoney(estimateRatesTotal)}</strong></span>
+              <span>Current rates total <strong>{fmtMoney(currentRatesTotal)}</strong></span>
+            </div>
+            <div className="doc-toggle" role="group" aria-label="Choose rates">
+              <button
+                type="button"
+                className={priceBasis === 'estimate' ? 'active' : ''}
+                onClick={() => applyPriceBasis('estimate')}
+              >
+                Use estimate rates
+              </button>
+              <button
+                type="button"
+                className={priceBasis === 'current' ? 'active' : ''}
+                onClick={() => applyPriceBasis('current')}
+              >
+                Use current rates
+              </button>
+            </div>
+            <p className="muted small" style={{ marginBottom: 0 }}>
+              You can still change any rate below before saving.
+            </p>
           </div>
+        )}
+
+        <div className="card">
+          <h2>Enter Product Code</h2>
           <div className="sku-row">
             <span className="input-wrap grow">
               <input
-                className="input" value={sku} onChange={(e) => { setSku(e.target.value); setSkuError(''); }}
-                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); skuAdd(); } }}
-                placeholder="Type product code (e.g. CEM-50) and press Enter"
-                aria-label="Quick add by product code" autoComplete="off"
+                className="input input-lg" value={sku}
+                inputMode="numeric" pattern="[0-9]*"
+                onChange={(e) => { setSku(e.target.value); setSkuError(''); }}
+                data-enter-custom
+                onKeyDown={(e) => {
+                  if (e.key !== 'Enter') return;
+                  e.preventDefault();
+                  if (e.ctrlKey || e.metaKey) {
+                    const scope = e.currentTarget.closest('form, [data-enter-scope]');
+                    if (scope) submitEnterScope(scope);
+                  } else if (e.shiftKey) enterNavStep(e.currentTarget, -1);
+                  else if (sku.trim()) skuAdd();
+                  else enterNavStep(e.currentTarget, 1);
+                }}
+                placeholder="e.g. 101 — then press Enter"
+                aria-label="Enter product code" autoComplete="off" autoFocus
               />
             </span>
-            <button type="button" className="btn secondary" onClick={skuAdd}>Add by Code</button>
+            <button type="button" className="btn" onClick={skuAdd}>Add</button>
           </div>
           {skuError && <div className="field-error" style={{ marginTop: 6 }}>{skuError}</div>}
+          <p className="muted small" style={{ marginBottom: 0 }}>
+            Type the code and press Enter — it jumps to Qty, then Rate, then the next item, like Tally. Enter moves to the next field everywhere; Ctrl+Enter saves.
+          </p>
         </div>
 
         <div className="card">
@@ -2704,60 +4416,100 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
               <span className="muted small" style={{ alignSelf: 'center' }}>Recent:</span>
               {recents.map((c) => (
                 <button
-                  key={c.name} type="button"
-                  className={`chip${customerName === c.name ? ' active' : ''}`}
-                  onClick={() => { setCustomerName(c.name); setCustomerPhone(c.phone); }}
+                  key={c.phone || c.name} type="button"
+                  className={`chip${normalizePartyPhone(customerPhone) === normalizePartyPhone(c.phone) && c.phone ? ' active' : ''}`}
+                  onClick={() => { setCustomerPhone(c.phone); setCustomerName(c.name === c.phone ? '' : c.name); }}
                 >
-                  {c.name}
+                  {c.name && c.name !== c.phone ? c.name : c.phone}
                 </button>
               ))}
             </div>
           )}
           <div className="form-grid">
-            <Field label="Customer name" hint="leave empty for walk-in">
-              <input className="input input-lg" list="customer-list" value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder="Walk-in customer" />
-              <datalist id="customer-list">
-                {state.customers.map((c) => <option key={c.id} value={c.name} />)}
-              </datalist>
+            <Field
+              label="Customer mobile number" hint="required"
+              helper={knownCustomer
+                ? `Existing customer${customerDue > 0 ? ` · ${fmtMoney(customerDue)} due` : ' · no dues'}`
+                : customerPhone && normalizePartyPhone(customerPhone)
+                  ? 'New customer — will be saved with this number'
+                  : 'Customer is identified by mobile number'}
+            >
+              <input
+                className="input input-lg" type="tel" inputMode="numeric" autoComplete="tel"
+                value={customerPhone} onChange={(e) => onCustomerPhone(e.target.value)}
+                placeholder="10-digit mobile number" required data-field="customer-phone"
+              />
             </Field>
-            <Field label="Customer phone" hint="for WhatsApp bill">
-              <input className="input" type="tel" value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} placeholder="Phone number" />
+            <Field label="Customer name" hint={knownCustomer && knownCustomer.name !== knownCustomer.phone ? 'existing — edit in Customers to rename' : 'optional'}>
+              <input className="input input-lg" value={customerName} readOnly={!!knownCustomer && knownCustomer.name !== knownCustomer.phone} onChange={(e) => setCustomerName(e.target.value)} placeholder="Customer name" />
             </Field>
-            <DateField label="Sale date" value={date} onChange={setDate} />
-            <Field label="Payment mode">
-              <Segmented options={['Cash', 'UPI', 'Card', 'Credit', 'Bank Transfer']} value={paymentMode} onChange={setPaymentMode} ariaLabel="Payment mode" />
-            </Field>
+            <DateField label={docType === 'estimate' ? 'Estimate date' : 'Sale date'} value={date} onChange={setDate} />
+            {docType === 'estimate' ? (
+              <Field label="Valid for (days)" helper="Estimate validity shown on print/share">
+                <input
+                  className="input input-lg" type="number" min="1" inputMode="numeric"
+                  value={validityDays} onChange={(e) => setValidityDays(e.target.value)}
+                />
+              </Field>
+            ) : (
+              <Field label="Payment mode">
+                <Segmented options={['Cash', 'UPI', 'Card', 'Credit', 'Bank Transfer']} value={paymentMode} onChange={setPaymentMode} ariaLabel="Payment mode" />
+              </Field>
+            )}
           </div>
         </div>
 
         <div className="card">
           <h2>Items</h2>
-          <ItemRows ctx={ctx} mode="sale" rows={rows} setRows={setRows} />
+          <ItemRows ctx={ctx} mode="sale" rows={rows} setRows={setRows} estimateMode={docType === 'estimate'} originalQtyByProduct={editSale ? Object.fromEntries(editSale.items.map((i) => [i.productId, (editSale.items.filter((x) => x.productId === i.productId).reduce((a, x) => a + x.qty, 0))])) : undefined} />
         </div>
 
         <div className="card">
-          <TotalsBox subtotal={subtotal} discount={discount} setDiscount={setDiscount} paid={paid} setPaid={setPaid} />
-          {paid === '' && total > 0 && paymentMode !== 'Credit' && (
+          <TotalsBox
+            subtotal={subtotal} discount={discount} setDiscount={setDiscount}
+            paid={paid} setPaid={setPaid}
+            hidePaid={docType === 'estimate'}
+            totalLabel={docType === 'estimate' ? 'Estimate total' : 'Total'}
+          />
+          {docType !== 'estimate' && paid === '' && total > 0 && paymentMode !== 'Credit' && (
             <p className="muted small" style={{ textAlign: 'right' }}>
               Tip: tap <strong>Full</strong> above if the customer paid everything, else {fmtMoney(total)} shows as due.
             </p>
           )}
           <div className="btn-row" style={{ marginTop: 14 }}>
-            <SaveButton phase={save.phase} label="Save Bill" />
+            <SaveButton
+              phase={save.phase}
+              label={docType === 'estimate'
+                ? (editEstimate ? 'Save Estimate Changes' : 'Save Estimate')
+                : editSale ? 'Save Invoice Changes'
+                : convertEstimate ? 'Save Invoice' : 'Save Bill'}
+            />
             <SaveButton
               phase={save.phase} label="Save & Print" savingLabel="Saving…" savedLabel="Saved"
               className="btn secondary" type="button" onClick={() => doSave(true)}
             />
-            <button className="btn secondary" type="button" onClick={() => go('sales')} disabled={save.busy}>Cancel</button>
+            <button
+              className="btn secondary" type="button"
+              onClick={() => go(docType === 'estimate' || convertEstimate ? 'estimates' : 'sales')}
+              disabled={save.busy}
+            >
+              Cancel
+            </button>
           </div>
         </div>
 
         <div className="sticky-total-bar">
           <span className="sticky-figures">
             <span>Total <strong>{fmtMoney(total)}</strong></span>
-            <span className={due > 0 ? 'neg' : 'pos'}>{due > 0 ? `Due ${fmtMoney(due)}` : 'Fully paid'}</span>
+            {docType === 'estimate'
+              ? <span className="muted">No stock change</span>
+              : <span className={due > 0 ? 'neg' : 'pos'}>{due > 0 ? `Due ${fmtMoney(due)}` : 'Fully paid'}</span>}
           </span>
-          <SaveButton phase={save.phase} label="Save Bill" className="btn sticky-save" />
+          <SaveButton
+            phase={save.phase}
+            label={docType === 'estimate' ? 'Save Estimate' : editSale ? 'Save Changes' : 'Save Bill'}
+            className="btn sticky-save"
+          />
         </div>
       </form>
     </div>
@@ -2765,7 +4517,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
 }
 
 function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
-  const { state, isOwner, go, setState, toast, printDoc, confirm } = ctx;
+  const { state, isOwner, go, setState, toast, printDoc, confirm, backend, refresh } = ctx;
   const [showPay, setShowPay] = useState(false);
   const [error, setError] = useState('');
   const [receiptSize, setReceiptSize] = useState<ReceiptSize>(state.settings.receiptSize || 'a4');
@@ -2779,21 +4531,44 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
     ? round2(sale.total - sale.items.reduce((a, i) => a + i.qty * i.avgCost, 0))
     : null;
 
-  const doVoid = async () => {
+  const doDelete = async () => {
     const ok = await confirm({
-      title: `Void bill ${sale.billNo}?`,
-      message: 'Stock will be added back and this bill will not count in profit.',
-      confirmLabel: 'Void Sale',
+      title: `Delete invoice ${sale.billNo}?`,
+      message: 'Delete = remove this bill, add stock back and remove its dues/profit. The bill number will not be reused.',
+      confirmLabel: 'Delete Invoice',
       danger: true,
     });
     if (!ok) return;
     setError('');
     try {
-      setState(voidSale(state, sale.id));
-      toast('Sale voided — stock added back');
+      if (backend) {
+        await backend.deleteSale(sale.id);
+        await refresh();
+      } else {
+        setState(deleteSale(state, sale.id));
+      }
+      toast('Invoice deleted — stock added back');
+      go('sales');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not void sale');
+      setError(err instanceof Error ? err.message : 'Could not delete invoice');
     }
+  };
+
+  const doEdit = () => {
+    go('sale-new', undefined, {
+      docType: 'invoice',
+      editSaleId: sale.id,
+      customerName: sale.customerName === sale.customerPhone ? '' : sale.customerName,
+      customerPhone: sale.customerPhone,
+      date: sale.date,
+      paid: String(sale.paid),
+      paymentMode: sale.paymentMode,
+      items: sale.items.map((it) => {
+        const prod = state.products.find((x) => x.id === it.productId);
+        return { label: prod ? productLabel(prod) : it.productName, qty: String(it.qty), rate: String(it.rate) };
+      }),
+      discount: sale.discount ? String(sale.discount) : '',
+    } satisfies BillPrefill);
   };
 
   const shareText = billShareText(state, sale);
@@ -2805,7 +4580,7 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
 
   const repeat = () => {
     go('sale-new', undefined, {
-      customerName: sale.customerName === 'Walk-in customer' ? '' : sale.customerName,
+      customerName: sale.customerName === sale.customerPhone ? '' : sale.customerName,
       customerPhone: sale.customerPhone,
       items: sale.items.map((it) => {
         const prod = state.products.find((x) => x.id === it.productId);
@@ -2820,6 +4595,13 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
     const next = clone(state);
     next.settings.receiptSize = size;
     setState(next);
+    // Print size is a shop setting: owner saves it to the server;
+    // employee choice applies to this print only.
+    if (backend && isOwner) {
+      backend.updateSettings({ receiptSize: size })
+        .then(() => refresh())
+        .catch((err) => toast(plainError(err), 'error'));
+    }
   };
 
   return (
@@ -2827,7 +4609,7 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       <button className="back-link" onClick={() => go('sales')}>← Sales</button>
       <div className="page-head">
         <div>
-          <h1>Bill {sale.billNo} {sale.status === 'void' && <span className="badge red">VOID</span>}</h1>
+          <h1>Bill {sale.billNo} {sale.status === 'void' && <span className="badge red">VOID</span>}{sale.status === 'deleted' && <span className="badge red">DELETED</span>}{sale.editedAt && <span className="badge amber">Edited</span>}</h1>
           <div className="sub">
             {fmtDate(sale.date)} · {sale.customerName}
             {sale.customerPhone ? ` · ${sale.customerPhone}` : ''} · {sale.paymentMode} · by {sale.createdBy}
@@ -2849,14 +4631,15 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
             </select>
             <button className="btn secondary" onClick={() => printDoc(invoiceNode(state, sale, receiptSize))}>Print</button>
           </span>
-          {due > 0 && customer && <button className="btn" onClick={() => setShowPay(true)}>Receive Payment</button>}
+          {due > 0 && customer && sale.status === 'active' && <button className="btn" onClick={() => setShowPay(true)}>Receive Payment</button>}
           <button className="btn secondary" onClick={repeat}>↻ Repeat Bill</button>
-          {isOwner && sale.status === 'active' && <button className="btn danger" onClick={doVoid}>Void Sale</button>}
+          {isOwner && sale.status === 'active' && <button className="btn secondary" onClick={doEdit}>Edit Invoice</button>}
+          {isOwner && sale.status === 'active' && <button className="btn danger" onClick={doDelete}>Delete Invoice</button>}
         </div>
       </div>
       {error && <div className="error-box">{error}</div>}
       {due > 0 && !customer && sale.status === 'active' && (
-        <div className="info-box">This walk-in bill has {fmtMoney(due)} due. Next time, enter the customer name so dues can be tracked under Customers.</div>
+        <div className="info-box">This bill has {fmtMoney(due)} due.</div>
       )}
       <div className="card">
         <div className="table-wrap">
@@ -2911,7 +4694,8 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
 // ---------------------------------------------------------------- Expenses
 
 function ExpenseFormModal({ ctx, expenseId, onClose }: { ctx: Ctx; expenseId?: string; onClose: () => void }) {
-  const { state, user, setState, toast } = ctx;
+  const requestId = useRef(newRequestId());
+  const { state, user, setState, toast, backend, refresh } = ctx;
   const existing = expenseId ? state.expenses.find((e) => e.id === expenseId) : undefined;
   const [date, setDate] = useState(existing?.date || todayStr());
   const [category, setCategory] = useState(existing?.category || 'Transport');
@@ -2930,8 +4714,13 @@ function ExpenseFormModal({ ctx, expenseId, onClose }: { ctx: Ctx; expenseId?: s
     if (!(num(amount) > 0)) return setError('Enter an amount more than ₹0');
     setError('');
     try {
-      await save.run(() => {
-        if (existing) {
+      await save.run(async () => {
+        if (backend) {
+          const input = { date, category: finalCategory, amount: num(amount), paymentMode, note: note.trim() };
+          if (existing) await backend.updateExpense(existing.id, input);
+          else await backend.addExpense(input, requestId.current);
+          await refresh();
+        } else if (existing) {
           setState(updateExpense(state, existing.id, { date, category: finalCategory, amount: num(amount), paymentMode, note: note.trim() }));
         } else {
           setState(addExpense(state, { date, category: finalCategory, amount: num(amount), paymentMode, note: note.trim(), createdBy: user.username }));
@@ -2981,7 +4770,7 @@ function ExpenseFormModal({ ctx, expenseId, onClose }: { ctx: Ctx; expenseId?: s
 }
 
 function Expenses({ ctx, initialAdd = false }: { ctx: Ctx; initialAdd?: boolean }) {
-  const { state, isOwner, setState, toast, confirm } = ctx;
+  const { state, isOwner, setState, toast, confirm, backend, refresh } = ctx;
   const [month, setMonth] = useState(todayStr().slice(0, 7));
   const [category, setCategory] = useState('All');
   const [showForm, setShowForm] = useState(initialAdd);
@@ -3002,8 +4791,17 @@ function Expenses({ ctx, initialAdd = false }: { ctx: Ctx; initialAdd?: boolean 
       danger: true,
     });
     if (!ok) return;
-    setState(deleteExpense(state, id));
-    toast('Expense deleted');
+    try {
+      if (backend) {
+        await backend.deleteExpense(id);
+        await refresh();
+      } else {
+        setState(deleteExpense(state, id));
+      }
+      toast('Expense deleted');
+    } catch (err) {
+      toast(plainError(err), 'error');
+    }
   };
 
   return (
@@ -3035,7 +4833,7 @@ function Expenses({ ctx, initialAdd = false }: { ctx: Ctx; initialAdd?: boolean 
       )}
       {expenses.length > 0 && (
         <div className="card" style={{ padding: '4px 16px' }}>
-          {expenses.map((e) => (
+          {expenses.slice(0, 100).map((e) => (
             <div key={e.id} className="list-row">
               <span>
                 <span className="strong">{e.category}</span>
@@ -3060,11 +4858,18 @@ function Expenses({ ctx, initialAdd = false }: { ctx: Ctx; initialAdd?: boolean 
 
 // ---------------------------------------------------------------- Customers / Suppliers
 
-function PartyFormModal({ ctx, type, onClose }: { ctx: Ctx; type: 'supplier' | 'customer'; onClose: () => void }) {
-  const { state, setState, toast } = ctx;
-  const [name, setName] = useState('');
-  const [phone, setPhone] = useState('');
-  const [address, setAddress] = useState('');
+function PartyFormModal({
+  ctx, type, party, onClose,
+}: {
+  ctx: Ctx;
+  type: 'supplier' | 'customer';
+  party?: Party;
+  onClose: () => void;
+}) {
+  const { state, setState, toast, backend, refresh } = ctx;
+  const [name, setName] = useState(party && party.name !== party.phone ? party.name : '');
+  const [phone, setPhone] = useState(party?.phone || '');
+  const [address, setAddress] = useState(party?.address || '');
   const [error, setError] = useState('');
   const save = useSave();
 
@@ -3072,8 +4877,20 @@ function PartyFormModal({ ctx, type, onClose }: { ctx: Ctx; type: 'supplier' | '
     e.preventDefault();
     setError('');
     try {
-      await save.run(() => setState(addParty(state, type, { name, phone: phone.trim(), address: address.trim() })));
-      toast(type === 'supplier' ? `Supplier added · ${name.trim()}` : `Customer added · ${name.trim()}`);
+      await save.run(async () => {
+        if (backend) {
+          if (party) await backend.updateParty(type, party.id, { name, phone: phone.trim(), address: address.trim() });
+          else await backend.addParty(type, { name, phone: phone.trim(), address: address.trim() });
+          await refresh();
+        } else if (party) {
+          setState(updateParty(state, type, party.id, { name, phone: phone.trim(), address: address.trim() }));
+        } else {
+          setState(addParty(state, type, { name, phone: phone.trim(), address: address.trim() }));
+        }
+      });
+      toast(party
+        ? `${type === 'supplier' ? 'Supplier' : 'Customer'} updated`
+        : type === 'supplier' ? `Supplier added · ${name.trim() || phone.trim()}` : `Customer added · ${name.trim() || phone.trim()}`);
       onClose();
     } catch (err) {
       if (err instanceof Error && err.message !== '__busy__') setError(err.message);
@@ -3081,14 +4898,14 @@ function PartyFormModal({ ctx, type, onClose }: { ctx: Ctx; type: 'supplier' | '
   };
 
   return (
-    <Modal title={type === 'supplier' ? 'Add Supplier' : 'Add Customer'} onClose={onClose}>
+    <Modal title={party ? `Edit ${type === 'supplier' ? 'Supplier' : 'Customer'}` : type === 'supplier' ? 'Add Supplier' : 'Add Customer'} onClose={onClose}>
       <form onSubmit={submit}>
         {error && <div className="error-box">{error}</div>}
-        <Field label="Name">
-          <input className="input input-lg" value={name} onChange={(e) => setName(e.target.value)} required autoFocus placeholder={type === 'supplier' ? 'e.g. Patel Building Materials' : 'e.g. Ramesh Contractor'} />
+        <Field label="Mobile number" hint="required — identified by this number">
+          <input className="input input-lg" type="tel" inputMode="numeric" autoComplete="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="10-digit mobile number" required autoFocus />
         </Field>
-        <Field label="Phone" hint="for WhatsApp">
-          <input className="input" type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="10-digit mobile number" />
+        <Field label="Name" hint="optional">
+          <input className="input input-lg" value={name} onChange={(e) => setName(e.target.value)} placeholder={type === 'supplier' ? 'e.g. Patel Building Materials' : 'e.g. Ramesh Contractor'} />
         </Field>
         <Field label="Address">
           <textarea className="input" value={address} onChange={(e) => setAddress(e.target.value)} rows={2} />
@@ -3125,7 +4942,7 @@ function Parties({ ctx, type }: { ctx: Ctx; type: 'supplier' | 'customer' }) {
         <button className="btn" onClick={() => setShowForm(true)}>+ Add {type === 'supplier' ? 'Supplier' : 'Customer'}</button>
       </div>
       <div className="toolbar">
-        <input className="input grow" placeholder={`Search ${title.toLowerCase()}…`} value={search} onChange={(e) => setSearch(e.target.value)} />
+        <input className="input grow" placeholder={`Search by mobile number or name…`} value={search} onChange={(e) => setSearch(e.target.value)} />
       </div>
       {summaries.length === 0 && (
         <EmptyState
@@ -3136,7 +4953,7 @@ function Parties({ ctx, type }: { ctx: Ctx; type: 'supplier' | 'customer' }) {
       )}
       {summaries.length > 0 && (
         <div className="card" style={{ padding: '4px 16px' }}>
-          {summaries.map((s) => (
+          {summaries.slice(0, 100).map((s) => (
             <button key={s.party.id} className="list-row" onClick={() => go(type, s.party.id)}>
               <span>
                 <span className="strong">{s.party.name}</span>
@@ -3161,8 +4978,12 @@ function Parties({ ctx, type }: { ctx: Ctx; type: 'supplier' | 'customer' }) {
 }
 
 function PartyDetail({ ctx, type, id }: { ctx: Ctx; type: 'supplier' | 'customer'; id: string }) {
-  const { state, go, toast } = ctx;
+  const { state, isOwner, go, setState, toast, confirm, backend, refresh } = ctx;
   const [showPay, setShowPay] = useState(false);
+  const [showEdit, setShowEdit] = useState(false);
+  const [editingPayment, setEditingPayment] = useState<State['payments'][number] | null>(null);
+  const [error, setError] = useState('');
+  const save = useSave();
   const party = (type === 'supplier' ? state.suppliers : state.customers).find((p) => p.id === id);
   if (!party) {
     return <div className="empty"><p>Not found.</p><button className="btn" onClick={() => go(type === 'supplier' ? 'suppliers' : 'customers')}>Back</button></div>;
@@ -3170,9 +4991,47 @@ function PartyDetail({ ctx, type, id }: { ctx: Ctx; type: 'supplier' | 'customer
   const summary = partySummaries(state, type).find((s) => s.party.id === party.id);
   const bills: (Purchase | Sale)[] = (
     type === 'supplier'
-      ? state.purchases.filter((p) => p.supplierId === party.id)
-      : state.sales.filter((s) => s.customerId === party.id)
+      ? state.purchases.filter((p) => p.supplierId === party.id && p.status !== 'deleted')
+      : state.sales.filter((s) => s.customerId === party.id && s.status !== 'deleted')
   ).sort((a, b) => b.date.localeCompare(a.date));
+  const doDeleteParty = async () => {
+    const ok = await confirm({
+      title: `Delete ${type} ${party.name}?`,
+      message: 'Delete works only if there are no bills, estimates or payments in history. Otherwise keep the record.',
+      confirmLabel: `Delete ${type === 'supplier' ? 'Supplier' : 'Customer'}`,
+      danger: true,
+    });
+    if (!ok) return;
+    setError('');
+    try {
+      await save.run(async () => {
+        if (backend) { await backend.deleteParty(type, party.id); await refresh(); }
+        else setState(deleteParty(state, type, party.id));
+      });
+      toast(`${type === 'supplier' ? 'Supplier' : 'Customer'} deleted`);
+      go(type === 'supplier' ? 'suppliers' : 'customers');
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(err.message);
+    }
+  };
+  const doDeletePayment = async (payment: State['payments'][number]) => {
+    const ok = await confirm({
+      title: `Delete payment of ${fmtMoney(payment.amount)}?`,
+      message: 'The due amount will increase again.',
+      confirmLabel: 'Delete Payment',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await save.run(async () => {
+        if (backend) { await backend.deletePayment(payment.id); await refresh(); }
+        else setState(deletePayment(state, payment.id));
+      });
+      toast('Payment deleted — due updated');
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(err.message);
+    }
+  };
   const payments = state.payments
     .filter((p) => p.partyType === type && p.partyId === party.id)
     .sort((a, b) => b.date.localeCompare(a.date));
@@ -3210,8 +5069,11 @@ function PartyDetail({ ctx, type, id }: { ctx: Ctx; type: 'supplier' | 'customer
               {type === 'supplier' ? 'Pay Supplier' : 'Receive Payment'}
             </button>
           )}
+          {isOwner && <button className="btn secondary" onClick={() => setShowEdit(true)}>Edit</button>}
+          {isOwner && <button className="btn danger" onClick={doDeleteParty} disabled={save.busy}>Delete</button>}
         </div>
       </div>
+      {error && <div className="error-box">{error}</div>}
 
       <div className="stat-grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
         <div className="stat">
@@ -3231,13 +5093,14 @@ function PartyDetail({ ctx, type, id }: { ctx: Ctx; type: 'supplier' | 'customer
       <div className="card">
         <h2>Bills</h2>
         {bills.length === 0 && <p className="muted">No bills yet.</p>}
-        {bills.map((b) => {
+        {bills.slice(0, 100).map((b) => {
           const due = billDue(state, b);
           return (
             <button key={b.id} className="list-row" onClick={() => go(type === 'supplier' ? 'purchase' : 'sale', b.id)}>
               <span>
                 <span className="strong">Bill {b.billNo}</span>
                 {b.status === 'void' && <span className="badge red" style={{ marginLeft: 8 }}>VOID</span>}
+                {b.editedAt && <span className="badge amber" style={{ marginLeft: 8 }}>Edited</span>}
                 <br />
                 <span className="muted small">{fmtDate(b.date)}</span>{' '}
                 <DueBadge total={b.total} due={due} status={b.status} />
@@ -3254,12 +5117,22 @@ function PartyDetail({ ctx, type, id }: { ctx: Ctx; type: 'supplier' | 'customer
         {payments.map((p) => (
           <div key={p.id} className="list-row">
             <span>{fmtDate(p.date)} · {p.mode} · for bill {p.billNo}{p.note ? ` · ${p.note}` : ''}</span>
-            <span className="strong">{fmtMoney(p.amount)}</span>
+            <span className="row-actions">
+              <span className="strong">{fmtMoney(p.amount)}</span>
+              {isOwner && (
+                <>
+                  <button className="btn secondary small" onClick={() => setEditingPayment(p)}>Edit</button>
+                  <button className="btn danger small" onClick={() => doDeletePayment(p)} disabled={save.busy}>Delete</button>
+                </>
+              )}
+            </span>
           </div>
         ))}
       </div>
 
       {showPay && <PaymentModal ctx={ctx} partyType={type} party={party} onClose={() => setShowPay(false)} />}
+      {showEdit && <PartyFormModal ctx={ctx} type={type} party={party} onClose={() => setShowEdit(false)} />}
+      {editingPayment && <PaymentEditModal ctx={ctx} payment={editingPayment} onClose={() => setEditingPayment(null)} />}
     </div>
   );
 }
@@ -3280,6 +5153,10 @@ function Reports({ ctx }: { ctx: Ctx }) {
     return { from, to };
   }, [preset, from, to, today]);
 
+  const rangeError = !range.from || !range.to
+    ? 'Choose both From and To dates.'
+    : range.from > range.to ? 'From date is after To date — fix the dates.' : '';
+  const lastRates = useMemo(() => lastPurchaseRates(state), [state]);
   const pl = useMemo(() => profitLoss(state, range.from, range.to), [state, range]);
   const isProfit = pl.netProfit >= 0;
   const margin = pl.salesTotal > 0 ? Math.round((pl.grossProfit / pl.salesTotal) * 100) : 0;
@@ -3297,15 +5174,16 @@ function Reports({ ctx }: { ctx: Ctx }) {
   const selDay = last7.find((d) => d.date === chartSel) || last7[6];
 
   const exportCsv = (kind: 'sales' | 'purchases' | 'expenses' | 'stock') => {
+    if (rangeError) return;
     if (kind === 'sales') {
       const rows: (string | number)[][] = [['Bill No', 'Date', 'Customer', 'Phone', 'Items', 'Subtotal', 'Discount', 'Total', 'Paid', 'Due', 'Mode', 'Status']];
-      for (const s of state.sales.filter((x) => x.date >= range.from && x.date <= range.to)) {
+      for (const s of state.sales.filter((x) => x.status !== 'deleted' && x.date >= range.from && x.date <= range.to)) {
         rows.push([s.billNo, s.date, s.customerName, s.customerPhone, s.items.map((i) => `${i.productName} x${i.qty}`).join('; '), s.subtotal, s.discount, s.total, round2(s.total - billDue(state, s)), billDue(state, s), s.paymentMode, s.status]);
       }
       download(`sales-${range.from}-to-${range.to}.csv`, toCsv(rows));
     } else if (kind === 'purchases') {
       const rows: (string | number)[][] = [['Supplier', 'Date', 'Bill No', 'Items', 'Subtotal', 'Discount', 'Total', 'Paid', 'Due', 'Mode', 'Status']];
-      for (const p of state.purchases.filter((x) => x.date >= range.from && x.date <= range.to)) {
+      for (const p of state.purchases.filter((x) => x.status !== 'deleted' && x.date >= range.from && x.date <= range.to)) {
         rows.push([p.supplierName, p.date, p.billNo, p.items.map((i) => `${i.productName} x${i.qty} @${i.rate}`).join('; '), p.subtotal, p.discount, p.total, round2(p.total - billDue(state, p)), billDue(state, p), p.paymentMode, p.status]);
       }
       download(`purchases-${range.from}-to-${range.to}.csv`, toCsv(rows));
@@ -3318,7 +5196,7 @@ function Reports({ ctx }: { ctx: Ctx }) {
     } else {
       const rows: (string | number)[][] = [['Product', 'Code', 'Category', 'Brand', 'Unit', 'Stock', 'Selling Price', 'Avg Purchase Price', 'Last Purchase Price', 'Stock Value']];
       for (const p of state.products.filter((x) => !x.archived)) {
-        rows.push([p.name, p.code, p.category, p.brand, p.unit, p.stock, p.sellingPrice, p.avgCost, lastPurchaseRate(state, p.id) ?? '', round2(p.stock * p.avgCost)]);
+        rows.push([p.name, p.code, p.category, p.brand, p.unit, p.stock, p.sellingPrice, p.avgCost, lastRates.get(p.id) ?? '', round2(p.stock * p.avgCost)]);
       }
       download(`stock-${today}.csv`, toCsv(rows));
     }
@@ -3506,9 +5384,11 @@ function Reports({ ctx }: { ctx: Ctx }) {
 // ---------------------------------------------------------------- Users (owner)
 
 function Users({ ctx }: { ctx: Ctx }) {
-  const { state, user, setState, toast } = ctx;
+  const { state, user, setState, toast, backend, refresh } = ctx;
   const [showAdd, setShowAdd] = useState(false);
   const [resetFor, setResetFor] = useState<User | null>(null);
+  const [renameFor, setRenameFor] = useState<User | null>(null);
+  const [renameName, setRenameName] = useState('');
   const [name, setName] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -3523,32 +5403,91 @@ function Users({ ctx }: { ctx: Ctx }) {
     if (!name.trim() || !uname || password.length < 6) {
       return setError('Enter name, username and a password of at least 6 characters');
     }
+    if (backend && !isValidUsername(uname)) {
+      return setError('Username must be 3-32 characters: small letters, numbers, dot, dash or underscore');
+    }
     if (state.users.some((u) => u.username.toLowerCase() === uname)) {
       return setError('This username is already taken');
     }
-    await save.run(() => {
-      const next = clone(state);
-      next.users.push({
-        id: uid('user'),
-        name: name.trim(),
-        username: uname,
-        passwordHash: hashPassword(password),
-        role: 'employee',
-        active: true,
+    try {
+      await save.run(async () => {
+        if (backend) {
+          await backend.manageEmployee({
+            action: 'create', name: name.trim(), username: uname, password,
+          });
+          await refresh();
+        } else {
+          const next = clone(state);
+          next.users.push({
+            id: uid('user'),
+            name: name.trim(),
+            username: uname,
+            passwordHash: hashPassword(password),
+            role: 'employee',
+            active: true,
+          });
+          setState(next);
+        }
       });
-      setState(next);
-    });
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(plainError(err));
+      return;
+    }
     setName(''); setUsername(''); setPassword('');
     setShowAdd(false);
     toast('Employee login created');
   };
 
-  const toggleActive = (u: User) => {
-    const next = clone(state);
-    const target = next.users.find((x) => x.id === u.id);
-    if (target) target.active = !target.active;
-    setState(next);
-    toast(target?.active ? `${u.name} activated` : `${u.name} deactivated`);
+  const toggleActive = async (u: User) => {
+    if (u.id === user.id) return; // owner can never switch self off
+    if (u.active) {
+      const ok = await ctx.confirm({
+        title: `Switch OFF login for ${u.name}?`,
+        message: `${u.name} will not be able to login anywhere — in the shop or outside. If they are logged in now, their access stops. You can switch it back ON anytime.`,
+        confirmLabel: 'Switch Login OFF',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    try {
+      if (backend) {
+        await backend.manageEmployee({
+          action: 'set_active', userId: u.id, active: !u.active,
+        });
+        await refresh();
+      } else {
+        const next = clone(state);
+        const target = next.users.find((x) => x.id === u.id);
+        if (target) target.active = !target.active;
+        setState(next);
+      }
+      toast(!u.active ? `${u.name} activated` : `${u.name} deactivated`);
+    } catch (err) {
+      toast(plainError(err), 'error');
+    }
+  };
+
+  const doRename = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renameFor || !renameName.trim()) return setError('Enter a name');
+    const target = renameFor;
+    try {
+      await save.run(async () => {
+        if (backend) {
+          await backend.renameUser(target.id, renameName.trim());
+          await refresh();
+        } else {
+          setState(renameUser(state, target.id, renameName.trim()));
+        }
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(plainError(err));
+      return;
+    }
+    setRenameFor(null);
+    setRenameName('');
+    setError('');
+    toast('Name updated');
   };
 
   const doReset = async (e: React.FormEvent) => {
@@ -3556,12 +5495,28 @@ function Users({ ctx }: { ctx: Ctx }) {
     if (!resetFor) return;
     if (newPassword.length < 6) return setError('Password must be at least 6 characters');
     const targetName = resetFor.name;
-    await save.run(() => {
-      const next = clone(state);
-      const target = next.users.find((x) => x.id === resetFor.id);
-      if (target) target.passwordHash = hashPassword(newPassword);
-      setState(next);
-    });
+    try {
+      await save.run(async () => {
+        if (backend) {
+          if (resetFor.id === user.id) {
+            await backend.changeOwnPassword(newPassword);
+          } else {
+            await backend.manageEmployee({
+              action: 'reset_password', userId: resetFor.id, password: newPassword,
+            });
+          }
+          await refresh();
+        } else {
+          const next = clone(state);
+          const target = next.users.find((x) => x.id === resetFor.id);
+          if (target) target.passwordHash = hashPassword(newPassword);
+          setState(next);
+        }
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(plainError(err));
+      return;
+    }
     setResetFor(null);
     setNewPassword('');
     setError('');
@@ -3583,17 +5538,32 @@ function Users({ ctx }: { ctx: Ctx }) {
             <span>
               <span className="strong">{u.name}</span>{' '}
               <span className={`badge ${u.role === 'owner' ? 'green' : 'grey'}`}>{u.role}</span>{' '}
-              {!u.active && <span className="badge red">deactivated</span>}
+              {!u.active && <span className="badge red">login off</span>}
               <br />
-              <span className="muted small">Username: {u.username}</span>
+              <span className="muted small">
+                Username: {u.username}
+                {u.role === 'employee' && (
+                  <> · Login: <strong className={u.active ? 'pos' : 'neg'}>{u.active ? 'On' : 'Off'}</strong></>
+                )}
+              </span>
             </span>
-            <span style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+            <span style={{ display: 'flex', gap: 12, flexWrap: 'wrap', justifyContent: 'flex-end', alignItems: 'center' }}>
+              <button className="btn secondary small" onClick={() => { setRenameFor(u); setRenameName(u.name); setError(''); }}>
+                Edit Name
+              </button>
               <button className="btn secondary small" onClick={() => { setResetFor(u); setError(''); }}>
                 {u.id === user.id ? 'Change My Password' : 'Reset Password'}
               </button>
               {u.role === 'employee' && (
-                <button className={`btn small ${u.active ? 'danger' : 'secondary'}`} onClick={() => toggleActive(u)}>
-                  {u.active ? 'Deactivate' : 'Activate'}
+                <button
+                  type="button"
+                  className={`login-toggle${u.active ? ' on' : ''}`}
+                  role="switch" aria-checked={u.active}
+                  aria-label={`Login ${u.active ? 'on' : 'off'} for ${u.name}`}
+                  onClick={() => toggleActive(u)}
+                >
+                  <span className="login-toggle-track"><span className="login-toggle-thumb" /></span>
+                  <span className="login-toggle-label">{u.active ? 'Login ON' : 'Login OFF'}</span>
                 </button>
               )}
             </span>
@@ -3612,11 +5582,26 @@ function Users({ ctx }: { ctx: Ctx }) {
               <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} required />
             </Field>
             <Field label="Password" hint="at least 6 characters">
-              <input className="input" type="text" value={password} onChange={(e) => setPassword(e.target.value)} required />
+              <input className="input" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
             </Field>
             <div className="btn-row">
               <SaveButton phase={save.phase} label="Create Login" />
               <button className="btn secondary" type="button" onClick={() => setShowAdd(false)} disabled={save.busy}>Cancel</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {renameFor && (
+        <Modal title={`Edit name for ${renameFor.username}`} onClose={() => setRenameFor(null)}>
+          <form onSubmit={doRename}>
+            {error && <div className="error-box">{error}</div>}
+            <Field label="Display name">
+              <input className="input input-lg" value={renameName} onChange={(e) => setRenameName(e.target.value)} required autoFocus />
+            </Field>
+            <div className="btn-row">
+              <SaveButton phase={save.phase} label="Save Name" />
+              <button className="btn secondary" type="button" onClick={() => setRenameFor(null)} disabled={save.busy}>Cancel</button>
             </div>
           </form>
         </Modal>
@@ -3643,7 +5628,7 @@ function Users({ ctx }: { ctx: Ctx }) {
 // ---------------------------------------------------------------- Settings (owner)
 
 function Settings({ ctx }: { ctx: Ctx }) {
-  const { state, setState, toast, go, confirm } = ctx;
+  const { state, setState, toast, go, confirm, backend, refresh } = ctx;
   const [shopName, setShopName] = useState(state.settings.shopName);
   const [phone, setPhone] = useState(state.settings.phone);
   const [address, setAddress] = useState(state.settings.address);
@@ -3652,37 +5637,64 @@ function Settings({ ctx }: { ctx: Ctx }) {
   const [defaultLowStock, setDefaultLowStock] = useState(String(state.settings.defaultLowStock));
   const [receiptSize, setReceiptSize] = useState<ReceiptSize>(state.settings.receiptSize || 'a4');
   const [error, setError] = useState('');
+  const [dangerText, setDangerText] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
   const save = useSave();
 
   const saveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!shopName.trim()) return setError('Shop name is required');
+    if (phone.trim() && !normalizePartyPhone(phone)) return setError('Shop phone must be a valid 10-digit mobile number, or leave it blank');
+    if (gstin.trim() && !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(gstin.trim().toUpperCase())) return setError('GSTIN format looks wrong — check it or leave it blank');
+    if (invoicePrefix.trim().length > 12) return setError('Invoice prefix is too long — keep it short, like INV-');
+    if (!isValidNumberText(defaultLowStock) || num(defaultLowStock) < 0) return setError('Default low-stock alert qty cannot be negative');
     setError('');
-    await save.run(() => {
-      const next = clone(state);
-      next.settings = {
-        ...next.settings,
-        shopName: shopName.trim(),
-        phone: phone.trim(),
-        address: address.trim(),
-        gstin: gstin.trim().toUpperCase(),
-        invoicePrefix: invoicePrefix.trim() || 'INV-',
-        defaultLowStock: num(defaultLowStock),
-        receiptSize,
-      };
-      setState(next);
-    });
-    toast('Settings saved');
+    try {
+      await save.run(async () => {
+        const patch = {
+          shopName: shopName.trim(),
+          phone: phone.trim(),
+          address: address.trim(),
+          gstin: gstin.trim().toUpperCase(),
+          invoicePrefix: invoicePrefix.trim() || 'INV-',
+          defaultLowStock: num(defaultLowStock),
+          receiptSize,
+        };
+        if (backend) {
+          await backend.updateSettings(patch);
+          await refresh();
+        } else {
+          const next = clone(state);
+          next.settings = { ...next.settings, ...patch };
+          setState(next);
+        }
+      });
+      toast('Settings saved');
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(plainError(err));
+    }
   };
 
-  const exportBackup = () => {
-    const next = clone(state);
-    next.settings.lastBackupAt = todayStr();
-    next.settings.backupNudgeDismissedUntil = null;
-    download(`hardware-store-backup-${todayStr()}.json`, JSON.stringify(next, null, 2), 'application/json');
-    setState(next);
-    toast('Backup downloaded — keep this file safe');
+  const exportBackup = async () => {
+    try {
+      // Backend: always export the latest server data, not a stale screen.
+      const source = backend ? await refresh() : state;
+      const next = clone(source);
+      next.settings.lastBackupAt = todayStr();
+      next.settings.backupNudgeDismissedUntil = null;
+      download(`hardware-store-backup-${todayStr()}.json`, JSON.stringify(next, null, 2), 'application/json');
+      if (backend) {
+        await backend.updateSettings({
+          lastBackupAt: todayStr(), backupNudgeDismissedUntil: null,
+        });
+        await refresh();
+      } else {
+        setState(next);
+      }
+      toast('Backup downloaded — keep this file safe');
+    } catch (err) {
+      toast(plainError(err), 'error');
+    }
   };
 
   const importBackup = (file: File) => {
@@ -3702,9 +5714,22 @@ function Settings({ ctx }: { ctx: Ctx }) {
             danger: true,
           });
           if (!ok) return;
-          setState(normalizeState(parsed));
-          toast('Backup restored');
-          go('dashboard');
+          try {
+            if (backend) {
+              if (dangerText.trim() !== 'RESTORE BACKUP') {
+                setError('Type RESTORE BACKUP in the confirm box below, then choose the backup file again.');
+                return;
+              }
+              await backend.importBackup(normalizeState(parsed), 'RESTORE BACKUP');
+              await refresh();
+            } else {
+              setState(normalizeState(parsed));
+            }
+            setDangerText(''); toast('Backup restored');
+            go('dashboard');
+          } catch (err) {
+            setError(plainError(err));
+          }
         })();
       } catch {
         setError('Could not read this backup file.');
@@ -3727,6 +5752,10 @@ function Settings({ ctx }: { ctx: Ctx }) {
   };
 
   const clearAll = async () => {
+    if (backend && dangerText.trim() !== 'CLEAR ALL DATA') {
+      setError('Type CLEAR ALL DATA in the confirm box below first.');
+      return;
+    }
     const ok = await confirm({
       title: 'Clear ALL data and start fresh?',
       message: 'Products, purchases, sales and expenses will be deleted. Logins and shop settings stay. Download a backup first if needed.',
@@ -3734,18 +5763,27 @@ function Settings({ ctx }: { ctx: Ctx }) {
       danger: true,
     });
     if (!ok) return;
-    const fresh = emptyState();
-    fresh.users = state.users;
-    fresh.settings = {
-      ...state.settings,
-      nextBillSeq: 1,
-      setupDismissed: false,
-      lastBackupAt: null,
-      backupNudgeDismissedUntil: null,
-    };
-    setState(fresh);
-    toast('All data cleared — ready for real use');
-    go('dashboard');
+    try {
+      if (backend) {
+        await backend.clearAllData('CLEAR ALL DATA');
+        await refresh();
+      } else {
+        const fresh = emptyState();
+        fresh.users = state.users;
+        fresh.settings = {
+          ...state.settings,
+          nextBillSeq: 1,
+          setupDismissed: false,
+          lastBackupAt: null,
+          backupNudgeDismissedUntil: null,
+        };
+        setState(fresh);
+      }
+      setDangerText(''); toast('All data cleared — ready for real use');
+      go('dashboard');
+    } catch (err) {
+      setError(plainError(err));
+    }
   };
 
   return (
@@ -3796,8 +5834,9 @@ function Settings({ ctx }: { ctx: Ctx }) {
       <div className="card">
         <h2>Backup &amp; Data</h2>
         <p className="muted small">
-          Data is saved on this device/browser. Download a backup regularly, and before changing phone or computer.
-          To use the same data on multiple devices, the Supabase cloud version is the next step (see README).
+          {backend
+            ? 'Shop data is saved securely on the server and shared on all devices. Still download a backup regularly — it is your copy if anything goes wrong.'
+            : 'Data is saved on this device/browser. Download a backup regularly, and before changing phone or computer.'}
         </p>
         <p className="small">
           <strong>Last backup:</strong>{' '}
@@ -3805,7 +5844,13 @@ function Settings({ ctx }: { ctx: Ctx }) {
         </p>
         <div className="btn-row">
           <button className="btn secondary" onClick={exportBackup}>Download Backup (JSON)</button>
-          <button className="btn secondary" onClick={() => fileRef.current?.click()}>Restore Backup</button>
+          <button className="btn secondary" onClick={() => {
+            if (backend && dangerText.trim() !== 'RESTORE BACKUP') {
+              setError('Type RESTORE BACKUP in the confirm box below first, then choose the backup file.');
+              return;
+            }
+            fileRef.current?.click();
+          }}>Restore Backup</button>
           <input
             ref={fileRef} type="file" accept="application/json" style={{ display: 'none' }}
             onChange={(e) => { const f = e.target.files?.[0]; if (f) importBackup(f); e.target.value = ''; }}
@@ -3814,9 +5859,35 @@ function Settings({ ctx }: { ctx: Ctx }) {
       </div>
 
       <div className="card">
-        <h2>Demo / Fresh Start</h2>
+        <h2>{backend ? 'Fresh Start' : 'Demo / Fresh Start'}</h2>
+        {backend && (
+          <>
+            <p className="muted small">
+              Restoring a backup or clearing data affects the whole shop on every
+              device. Type <strong>RESTORE BACKUP</strong> or <strong>CLEAR ALL DATA</strong> to confirm.
+              Logins and shop settings stay.
+            </p>
+            <Field label="Type to confirm dangerous actions">
+              <input
+                className="input" value={dangerText}
+                onChange={(e) => setDangerText(e.target.value)}
+                placeholder="RESTORE BACKUP or CLEAR ALL DATA"
+                autoComplete="off"
+                onKeyDown={(e) => {
+                  if (e.key !== 'Enter') return;
+                  e.preventDefault();
+                  if (dangerText.trim() === 'CLEAR ALL DATA') void clearAll();
+                  else if (dangerText.trim() === 'RESTORE BACKUP') fileRef.current?.click();
+                  else setError('Type RESTORE BACKUP or CLEAR ALL DATA exactly.');
+                }}
+              />
+            </Field>
+          </>
+        )}
         <div className="btn-row">
-          <button className="btn secondary" onClick={resetDemo}>Reset to Demo Data</button>
+          {!backend && (
+            <button className="btn secondary" onClick={resetDemo}>Reset to Demo Data</button>
+          )}
           <button className="btn danger" onClick={clearAll}>Clear All Data (Start Fresh)</button>
         </div>
       </div>

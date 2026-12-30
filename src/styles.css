@@ -1,4 +1,4 @@
-/* Shree Hardware Store — simple internal business tool UI.
+/* RTC Hardware — simple internal business tool UI.
    Restrained, purpose-built: plain surfaces, clear labels, big touch targets. */
 
 :root {
@@ -818,4 +818,275 @@ button.simple-row:active { background: #faf8f1; }
 @media (max-width: 380px) {
   .simple-hero-amount { font-size: 37px; }
   .simple-actions button { font-size: 12.5px; }
+}
+
+/* Employee login ON/OFF toggle */
+.login-toggle {
+  display: inline-flex; align-items: center; gap: 8px;
+  background: none; border: 0; padding: 6px 2px; cursor: pointer;
+  font: inherit; min-height: 44px;
+}
+.login-toggle-track {
+  width: 52px; height: 30px; border-radius: 999px; flex: 0 0 52px;
+  background: #d8d2c2; position: relative; transition: background .18s ease;
+}
+.login-toggle-thumb {
+  position: absolute; top: 3px; left: 3px; width: 24px; height: 24px;
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.25);
+  transition: left .18s ease;
+}
+.login-toggle.on .login-toggle-track { background: var(--green); }
+.login-toggle.on .login-toggle-thumb { left: 25px; }
+.login-toggle-label { font-weight: 750; font-size: 13.5px; color: var(--muted); white-space: nowrap; }
+.login-toggle.on .login-toggle-label { color: var(--green); }
+.login-toggle:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; border-radius: 8px; }
+
+/* CSV import preview */
+.import-preview { max-height: 320px; overflow: auto; margin-bottom: 12px; }
+.import-preview table { font-size: 13.5px; }
+.import-preview .row-error td { background: #fdf1f0; }
+.import-errors { margin: 8px 0 0; padding-left: 18px; }
+@media (prefers-reduced-motion: reduce) {
+  .login-toggle-track, .login-toggle-thumb { transition: none; }
+}
+
+/* Estimates, convert, edit/delete */
+.doc-toggle {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+  background: #ece7d8; border: 1px solid var(--border); border-radius: 14px;
+  padding: 4px; margin: 0 0 14px;
+}
+.doc-toggle button {
+  border: 0; background: transparent; border-radius: 10px; min-height: 46px;
+  font: inherit; font-weight: 750; color: var(--muted); cursor: pointer;
+}
+.doc-toggle button.active { background: var(--surface); color: var(--ink); box-shadow: 0 1px 4px rgba(40,45,35,.14); }
+.doc-toggle button:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.convert-card { border-color: #d9c98f; background: #fffdf4; }
+.rate-change-list { display: grid; gap: 0; margin: 10px 0; }
+.rate-change-row {
+  display: flex; justify-content: space-between; gap: 14px; align-items: baseline;
+  padding: 10px 0; border-bottom: 1px solid #eee5c8;
+}
+.rate-change-row:last-child { border-bottom: 0; }
+.rate-change-row.changed { background: #fff6d8; margin: 0 -8px; padding-left: 8px; padding-right: 8px; border-radius: 8px; }
+.rate-change-values { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.convert-totals {
+  display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 12px 0;
+  font-size: 15px;
+}
+.list-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; text-align: left; }
+.list-side { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; white-space: nowrap; }
+.badge.status-open { background: var(--green-soft); color: var(--green); }
+.badge.status-converted { background: #e3ecff; color: #315da8; }
+.badge.status-expired { background: var(--amber-soft); color: var(--amber); }
+.badge.status-cancelled { background: var(--red-soft); color: var(--red); }
+.detail-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px;
+}
+.detail-grid > div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.link-button {
+  background: none; border: 0; padding: 0; font: inherit; font-weight: 750;
+  color: var(--green); text-align: left; cursor: pointer;
+}
+.inv-doc-title {
+  text-align: center; font-size: 22px; font-weight: 850; letter-spacing: .18em;
+  margin: 10px 0 14px;
+}
+.category-row {
+  display: flex; align-items: center; gap: 8px; padding: 10px 0;
+  border-bottom: 1px solid #eee9da;
+}
+.category-row:last-of-type { border-bottom: 0; }
+.category-row .grow { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.row-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+@media (max-width: 560px) {
+  .rate-change-row { align-items: flex-start; }
+  .rate-change-values { white-space: normal; }
+  .category-row { align-items: flex-start; flex-wrap: wrap; }
+  .category-row .grow { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .doc-toggle button { transition: none; }
+}
+
+/* ================= item rows: even alignment =================
+   One grid for every bill-entry row (sale / estimate / convert / edit /
+   purchase): labels share a baseline, controls share a height and top
+   edge, helper text has a reserved slot so it never shifts other columns. */
+.item-rows { gap: 12px; }
+.item-row {
+  grid-template-columns: minmax(220px, 1fr) 158px 138px 112px 44px;
+  column-gap: 12px; row-gap: 10px;
+  align-items: start;
+  padding: 14px;
+}
+.item-row .field { gap: 6px; min-width: 0; }
+.item-row .field label,
+.item-row .item-amount-label {
+  display: block; height: 18px; line-height: 18px;
+  font-size: 13.5px; font-weight: 600; color: #3c4541;
+  text-transform: none; letter-spacing: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.item-row .input,
+.item-row .qty-stepper { height: 52px; min-height: 52px; }
+.item-row .qty-stepper input { height: 100%; min-height: 0; }
+.item-helper {
+  display: block; min-height: 16px; line-height: 16px;
+}
+.item-helper .field-helper,
+.item-helper .field-error { display: block; line-height: 16px; }
+.item-amount {
+  display: flex; flex-direction: column; gap: 6px;
+  align-items: stretch; padding: 0; text-align: right;
+}
+.item-amount-label { text-align: right; }
+.item-amount-value {
+  display: flex; align-items: center; justify-content: flex-end;
+  height: 52px; font-size: 16px; font-weight: 750;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.item-row .remove-btn {
+  width: 44px; height: 52px; margin-top: 24px; /* label 18 + gap 6 */
+  display: flex; align-items: center; justify-content: center;
+  justify-self: stretch; align-self: start; line-height: 1;
+}
+
+@media (max-width: 899px) {
+  .item-row {
+    grid-template-columns: 140px minmax(0, 1fr) minmax(78px, auto);
+    grid-template-areas:
+      "product product remove"
+      "qty rate amount";
+    column-gap: 10px; row-gap: 12px;
+    padding: 12px;
+  }
+  .item-row .item-product { grid-area: product; }
+  .item-row .item-qty { grid-area: qty; }
+  .item-row .item-rate { grid-area: rate; }
+  .item-row .item-amount { grid-area: amount; align-items: stretch; }
+  .item-row .remove-btn { grid-area: remove; width: 44px; justify-self: end; }
+  .item-row .qty-stepper button { width: 38px; flex-basis: 38px; }
+  .item-amount-value { font-size: 15px; }
+}
+@media (max-width: 380px) {
+  .item-row { grid-template-columns: 128px minmax(0, 1fr) minmax(72px, auto); column-gap: 8px; }
+  .item-row .qty-stepper button { width: 34px; flex-basis: 34px; }
+}
+
+/* ================= mobile audit fixes (390 / 360) ================= */
+@media (max-width: 899px) {
+  /* top bar + back links: proper thumb targets */
+  .topbar button { min-height: 44px; padding: 9px 14px; }
+  .back-link { display: inline-flex; align-items: center; min-height: 44px; padding: 6px 2px; }
+  .chip { min-height: 44px; }
+  .mini-chip { min-height: 40px; padding: 8px 14px; }
+  .btn.small { min-height: 44px; padding: 9px 14px; }
+  .icon-btn { min-width: 44px; min-height: 44px; }
+
+  /* toolbars: even rows — search full width, controls share the row */
+  .toolbar { gap: 8px; }
+  .toolbar > .btn { flex: 1 1 42%; justify-content: center; }
+  .toolbar .grow { flex: 1 1 100%; min-width: 0; }
+  .toolbar .input:not(.grow) { flex: 1 1 42%; min-width: 0; width: auto; }
+  .toolbar .chip { flex: 0 1 auto; }
+
+  /* button rows: even halves instead of ragged wraps */
+  .btn-row { gap: 8px; }
+  .btn-row > .btn, .btn-row > .print-size { flex: 1 1 42%; justify-content: center; min-height: 48px; }
+  .btn-row > .btn.whatsapp-btn { flex-basis: 100%; }
+
+  /* stat cards: labels/values/notes line up across the row */
+  .stat { display: flex; flex-direction: column; padding: 13px 14px; }
+  .stat .label { min-height: 30px; line-height: 1.25; }
+  .stat .value { font-size: 21px; line-height: 1.2; white-space: nowrap; }
+  .stat .note { margin-top: auto; padding-top: 3px; }
+  .detail-grid { grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .detail-grid .stat { padding: 11px 10px; }
+  .detail-grid .stat .value { font-size: 16.5px; }
+  .detail-grid .stat .label { font-size: 11px; min-height: 28px; }
+
+  /* tables: fit the phone, no sideways scroll, dates on one line */
+  .table-wrap { overflow-x: visible; }
+  table { font-size: 13px; }
+  th { padding: 8px 5px; font-size: 11px; }
+  td { padding: 9px 5px; overflow-wrap: anywhere; }
+  td:first-child, th:first-child { padding-left: 2px; }
+  td:last-child, th:last-child { padding-right: 2px; }
+  td.num, th.num { white-space: nowrap; overflow-wrap: normal; }
+
+  /* list rows with actions (expenses, users): text gets room, actions even */
+  .list-row { flex-wrap: wrap; row-gap: 8px; }
+  .list-row > span:first-child { flex: 1 1 55%; min-width: 0; }
+
+  /* segmented controls: even grid, no lone full-width last option */
+  .segmented { display: grid; grid-template-columns: repeat(3, 1fr); }
+  .segmented button { min-height: 48px; padding: 10px 4px; font-size: 13.5px; }
+  .segmented button:last-child:nth-child(5) { grid-column: span 2; }
+
+  /* More menu: last tile spans when odd */
+  .more-grid button:last-child:nth-child(odd) { grid-column: span 2; }
+
+  /* modals: safe-area bottom, scroll inside */
+  .modal { padding-bottom: calc(20px + env(safe-area-inset-bottom)); }
+
+  /* bill forms: last content clears sticky save bar + bottom nav */
+  .bill-form-page { padding-bottom: 150px; }
+  .content { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
+
+  /* item rows: product full width, remove at label row, wider rate */
+  .item-row {
+    position: relative;
+    grid-template-columns: 128px 84px minmax(0, 1fr);
+    grid-template-areas:
+      "product product product"
+      "qty rate amount";
+  }
+  .item-row .remove-btn {
+    position: absolute; top: 8px; right: 8px;
+    width: 44px; height: 44px; margin-top: 0;
+  }
+  .item-row .item-product label { padding-right: 52px; }
+}
+@media (max-width: 380px) {
+  .item-row { grid-template-columns: 116px 78px minmax(0, 1fr); column-gap: 6px; }
+  .stat .value { font-size: 19px; }
+  .detail-grid .stat .value { font-size: 15px; }
+}
+
+@media (max-width: 899px) {
+  .item-row { column-gap: 8px; }
+  .item-row .qty-stepper button { width: 38px; flex-basis: 38px; }
+  .print-group { display: flex; flex: 1 1 100%; gap: 8px; }
+  .print-group .print-size, .print-group .btn { flex: 1 1 42%; min-height: 48px; }
+}
+@media (max-width: 380px) {
+  .item-row .qty-stepper button { width: 34px; flex-basis: 34px; }
+}
+
+/* Full-system QA fixes */
+.print-status {
+  text-align: center; font-weight: 800; letter-spacing: 2px;
+  border: 2px solid currentColor; padding: 4px 8px; margin: 8px auto;
+  max-width: 220px; color: var(--red);
+}
+.invoice.receipt-80mm { width: 72mm; max-width: 72mm; }
+.invoice.receipt-58mm { width: 48mm; max-width: 48mm; }
+.invoice td, .invoice th { overflow-wrap: anywhere; }
+.offline-pill { max-width: calc(100vw - 24px); white-space: normal; text-align: center; }
+@media (max-width: 899px) {
+  .input, select.input, textarea.input { font-size: 16px; }
+  .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  .stat { min-width: 0; }
+  .stat .value { overflow-wrap: anywhere; }
+  .btn.small, .chip, .mini-chip { min-height: 44px; }
+  .list-row { min-width: 0; }
+  .list-row > * { min-width: 0; overflow-wrap: anywhere; }
+}
+@media print {
+  @page { margin: 6mm; }
+  #print-root { padding: 0; }
+  .invoice.receipt-80mm { width: 72mm; max-width: 72mm; }
+  .invoice.receipt-58mm { width: 48mm; max-width: 48mm; }
 }

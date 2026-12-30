@@ -57,8 +57,9 @@ export interface Purchase {
   total: number;
   paid: number;
   paymentMode: string;
-  status: 'active' | 'void';
+  status: 'active' | 'void' | 'deleted';
   createdBy: string;
+  editedAt?: string | null;
 }
 
 export interface SaleItem {
@@ -83,8 +84,40 @@ export interface Sale {
   total: number;
   paid: number;
   paymentMode: string;
-  status: 'active' | 'void';
+  status: 'active' | 'void' | 'deleted';
   createdBy: string;
+  editedAt?: string | null;
+  estimateId?: string | null;
+}
+
+export interface EstimateItem {
+  productId: string;
+  productName: string;
+  qty: number;
+  rate: number;
+  amount: number;
+}
+
+export type EstimateStatus = 'open' | 'converted' | 'cancelled';
+
+export interface Estimate {
+  id: string;
+  estimateNo: string;
+  customerId: string | null;
+  customerName: string;
+  customerPhone: string;
+  date: string;
+  validityDays: number;
+  items: EstimateItem[];
+  subtotal: number;
+  discount: number;
+  total: number;
+  status: EstimateStatus;
+  convertedSaleId?: string | null;
+  convertedBillNo?: string | null;
+  conversionBasis?: 'estimate' | 'current' | null;
+  createdBy: string;
+  editedAt?: string | null;
 }
 
 export interface Expense {
@@ -132,6 +165,7 @@ export interface Settings {
   invoicePrefix: string;
   defaultLowStock: number;
   nextBillSeq: number;
+  nextEstimateSeq?: number;
   // Added in polish pass — optional so first-draft saved data still loads.
   receiptSize?: ReceiptSize;
   lastBackupAt?: string | null;
@@ -142,11 +176,14 @@ export interface Settings {
 export interface State {
   version: number;
   users: User[];
+  /** Product categories (also derived from products for old saved data). */
+  categories?: string[];
   products: Product[];
   suppliers: Party[];
   customers: Party[];
   purchases: Purchase[];
   sales: Sale[];
+  estimates?: Estimate[];
   expenses: Expense[];
   payments: Payment[];
   movements: Movement[];
@@ -196,20 +233,145 @@ export function daysAgoStr(n: number): string {
 }
 
 export function fmtDate(iso: string): string {
-  if (!iso) return '-';
+  if (!isValidDateString(iso)) return '-';
   const d = new Date(iso + 'T00:00:00');
   return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
+export function isValidDateString(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
 export function fmtMoney(n: number): string {
-  const abs = Math.abs(n);
-  // Whole rupees for larger amounts; paise only shown on small amounts.
-  const decimals = abs >= 1000 || abs % 1 === 0 ? 0 : 2;
+  const rounded = Number.isFinite(n) ? round2(n) : 0;
+  const abs = Math.abs(rounded);
+  // Show paise whenever they exist so printed lines always add up.
+  const decimals = abs % 1 === 0 ? 0 : 2;
   const s = abs.toLocaleString('en-IN', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
-  return `${n < 0 ? '-' : ''}₹${s}`;
+  return `${rounded < 0 ? '-' : ''}₹${s}`;
+}
+
+/**
+ * Normalise a party phone to the 10-digit Indian mobile number.
+ * Accepts +91 / 91 / 0 prefixes and spaces/dashes. Returns '' if invalid.
+ * Customers and suppliers are identified by this number.
+ */
+export function normalizePartyPhone(phone: string): string {
+  const raw = String(phone || '').trim();
+  // Letters mixed into a number are a typing error, not a valid mobile.
+  if (/[A-Za-z]/.test(raw)) return '';
+  let digits = raw.replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
+  if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+  return /^[6-9]\d{9}$/.test(digits) ? digits : '';
+}
+
+export function findPartyByPhone(
+  state: State,
+  type: 'supplier' | 'customer',
+  phone: string,
+): Party | undefined {
+  const normalized = normalizePartyPhone(phone);
+  if (!normalized) return undefined;
+  const list = type === 'supplier' ? state.suppliers : state.customers;
+  return list.find((x) => normalizePartyPhone(x.phone) === normalized);
 }
 
 export const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+const finiteNumber = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value);
+
+function assertFinite(value: unknown, label: string): number {
+  if (!finiteNumber(value)) throw new Error(`${label} must be a valid number`);
+  return value;
+}
+
+function assertNonNegative(value: unknown, label: string): number {
+  const n = assertFinite(value, label);
+  if (n < 0) throw new Error(`${label} cannot be negative`);
+  return round2(n);
+}
+
+function assertPositive(value: unknown, label: string): number {
+  const n = assertFinite(value, label);
+  if (n <= 0) throw new Error(`${label} must be more than 0`);
+  return round2(n);
+}
+
+function validDateOrToday(value: string | undefined, fallback = todayStr()): string {
+  const date = (value || '').trim() || fallback;
+  if (!isValidDateString(date)) throw new Error('Enter a valid date');
+  return date;
+}
+
+function validatePaymentMode(mode: string, paid: number): string {
+  const clean = String(mode || '').trim();
+  if (!PAYMENT_MODES.includes(clean)) throw new Error('Choose a valid payment mode');
+  if (paid > 0 && clean === 'Credit') {
+    throw new Error('Paid amount is entered, so choose Cash, UPI, Card or Bank Transfer. Use Credit only when nothing is paid.');
+  }
+  return clean;
+}
+
+/**
+ * Discount/paid are never silently clamped: money typed by the counter
+ * must either be recorded exactly or rejected with a plain message.
+ */
+function validateBillMoney(
+  subtotal: number,
+  discountInput: number,
+  paidInput: number,
+  paymentMode: string,
+): { discount: number; total: number; paid: number; paymentMode: string } {
+  const discount = assertNonNegative(discountInput, 'Discount');
+  if (discount > subtotal) {
+    throw new Error(`Discount cannot be more than the bill amount (${fmtMoney(subtotal)})`);
+  }
+  const total = round2(subtotal - discount);
+  const paid = assertNonNegative(paidInput, 'Paid amount');
+  if (paid > total) {
+    throw new Error(
+      `Paid amount cannot be more than the bill total (${fmtMoney(total)}). ` +
+      'Record only the bill amount here; return the extra cash as change.',
+    );
+  }
+  return { discount, total, paid, paymentMode: validatePaymentMode(paymentMode, paid) };
+}
+
+function validateEstimateMoney(subtotal: number, discountInput: number) {
+  const discount = assertNonNegative(discountInput, 'Discount');
+  if (discount > subtotal) {
+    throw new Error(`Discount cannot be more than the estimate amount (${fmtMoney(subtotal)})`);
+  }
+  return { discount, total: round2(subtotal - discount) };
+}
+
+function validateItemNumbers(
+  product: Product,
+  qtyInput: number,
+  rateInput: number,
+): { qty: number; rate: number } {
+  const qty = assertFinite(qtyInput, `Qty for ${product.name}`);
+  if (qty <= 0) throw new Error(`Qty must be more than 0 for ${product.name}`);
+  const rate = assertFinite(rateInput, `Rate for ${product.name}`);
+  if (rate < 0) throw new Error(`Rate cannot be negative for ${product.name}`);
+  return { qty: round2(qty), rate: round2(rate) };
+}
+
+function assertUniqueProductCode(state: State, code: string, excludeId?: string) {
+  const key = code.trim().toLowerCase();
+  if (!key) return;
+  const clash = state.products.find(
+    (x) => x.id !== excludeId && x.code.trim().toLowerCase() === key,
+  );
+  if (clash) {
+    throw new Error(`Product code ${code.trim()} is already used by ${clash.name}. Use a different code.`);
+  }
+}
 
 // ---------- cost / stock logic ----------
 
@@ -271,26 +433,109 @@ export interface ProductInput {
   lowStockQty: number;
 }
 
-export function addProduct(state: State, input: ProductInput): State {
+export function allCategories(state: State): string[] {
+  const seen = new Map<string, string>();
+  for (const c of [...(state.categories || []), ...state.products.map((x) => x.category)]) {
+    const name = (c || '').trim();
+    if (name && !seen.has(name.toLowerCase())) seen.set(name.toLowerCase(), name);
+  }
+  return [...seen.values()].sort((a, b) => a.localeCompare(b));
+}
+
+export function addCategory(state: State, name: string): State {
   const s = clone(state);
-  const product: Product = {
-    id: uid('prod'),
-    ...input,
-    stock: input.openingStock,
-    avgCost: input.openingStock > 0 ? input.openingCost : 0,
-    archived: false,
-  };
-  s.products.push(product);
-  if (input.openingStock !== 0) {
-    addMovement(s, product, todayStr(), 'opening', input.openingStock, input.openingCost, 'Opening stock');
+  const clean = name.trim();
+  if (!clean) throw new Error('Category name is required');
+  s.estimates = s.estimates || [];
+  s.settings.nextEstimateSeq = s.settings.nextEstimateSeq || (s.estimates.length + 1);
+  s.categories = allCategories(s);
+  if (!s.categories.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+    s.categories.push(clean);
+    s.categories.sort((a, b) => a.localeCompare(b));
   }
   return s;
 }
 
-export function updateProduct(state: State, id: string, patch: Partial<Product>): State {
-  const s = clone(state);
-  const p = s.products.find((x) => x.id === id);
-  if (p) Object.assign(p, patch);
+export function addProduct(state: State, input: ProductInput): State {
+  const name = String(input.name || '').trim();
+  if (!name) throw new Error('Product name is required');
+  const code = String(input.code || '').trim();
+  assertUniqueProductCode(state, code);
+  const clean: ProductInput = {
+    name,
+    code,
+    category: String(input.category || '').trim() || 'General',
+    brand: String(input.brand || '').trim(),
+    unit: String(input.unit || '').trim() || 'pcs',
+    sellingPrice: assertPositive(input.sellingPrice, 'Selling price'),
+    openingStock: assertNonNegative(input.openingStock, 'Opening stock'),
+    openingCost: assertNonNegative(input.openingCost, 'Opening cost'),
+    lowStockQty: assertNonNegative(input.lowStockQty, 'Low stock alert qty'),
+  };
+  let s = clone(state);
+  s = addCategory(s, clean.category);
+  const product: Product = {
+    id: uid('prod'),
+    ...clean,
+    stock: clean.openingStock,
+    avgCost: clean.openingStock > 0 ? clean.openingCost : 0,
+    archived: false,
+  };
+  s.products.push(product);
+  if (clean.openingStock !== 0) {
+    addMovement(s, product, todayStr(), 'opening', clean.openingStock, clean.openingCost, 'Opening stock');
+  }
+  return s;
+}
+
+export function updateProduct(
+  state: State,
+  id: string,
+  patch: Partial<Product>,
+  opts: { allowStockFields?: boolean } = {},
+): State {
+  const existing = state.products.find((x) => x.id === id);
+  if (!existing) throw new Error('Product not found');
+  if (!opts.allowStockFields) {
+    for (const key of ['stock', 'openingStock', 'openingCost', 'avgCost'] as const) {
+      if (patch[key] !== undefined) {
+        throw new Error('Stock and cost cannot be edited directly. Use stock adjustment or a purchase.');
+      }
+    }
+  }
+  const clean: Partial<Product> = { ...patch };
+  delete clean.id;
+  if (clean.name !== undefined) {
+    clean.name = String(clean.name || '').trim();
+    if (!clean.name) throw new Error('Product name is required');
+  }
+  if (clean.code !== undefined) {
+    clean.code = String(clean.code || '').trim();
+    assertUniqueProductCode(state, clean.code, id);
+  }
+  if (clean.category !== undefined) clean.category = String(clean.category || '').trim() || 'General';
+  if (clean.brand !== undefined) clean.brand = String(clean.brand || '').trim();
+  if (clean.unit !== undefined) clean.unit = String(clean.unit || '').trim() || 'pcs';
+  if (clean.sellingPrice !== undefined) {
+    clean.sellingPrice = assertPositive(clean.sellingPrice, 'Selling price');
+  }
+  if (clean.lowStockQty !== undefined) {
+    clean.lowStockQty = assertNonNegative(clean.lowStockQty, 'Low stock alert qty');
+  }
+  if (opts.allowStockFields) {
+    if (clean.stock !== undefined) clean.stock = assertNonNegative(clean.stock, 'Stock');
+    if (clean.openingStock !== undefined) {
+      clean.openingStock = assertNonNegative(clean.openingStock, 'Opening stock');
+    }
+    if (clean.openingCost !== undefined) {
+      clean.openingCost = assertNonNegative(clean.openingCost, 'Opening cost');
+    }
+    if (clean.avgCost !== undefined) clean.avgCost = assertNonNegative(clean.avgCost, 'Average cost');
+  }
+  let s = clone(state);
+  if (clean.category) s = addCategory(s, clean.category);
+  const p = s.products.find((x) => x.id === id)!;
+  Object.assign(p, clean);
   return s;
 }
 
@@ -300,12 +545,16 @@ export function archiveProduct(state: State, id: string): State {
 }
 
 export function adjustStock(state: State, productId: string, delta: number, reason: string): State {
+  const cleanDelta = assertFinite(delta, 'Stock adjustment qty');
+  if (round2(cleanDelta) === 0) throw new Error('Enter a stock adjustment qty (not 0)');
   const s = clone(state);
   const p = s.products.find((x) => x.id === productId);
   if (!p) throw new Error('Product not found');
-  if (p.stock + delta < 0) throw new Error(`Stock cannot go below 0 (current stock ${p.stock})`);
-  p.stock = round2(p.stock + delta);
-  addMovement(s, p, todayStr(), 'adjustment', delta, null, 'Stock adjustment', reason);
+  if (round2(p.stock + cleanDelta) < 0) {
+    throw new Error(`Stock cannot go below 0 (current stock ${p.stock})`);
+  }
+  p.stock = round2(p.stock + cleanDelta);
+  addMovement(s, p, todayStr(), 'adjustment', round2(cleanDelta), null, 'Stock adjustment', String(reason || '').trim());
   return s;
 }
 
@@ -325,47 +574,50 @@ export interface PurchaseInput {
 
 export function addPurchase(state: State, input: PurchaseInput): { state: State; purchase: Purchase } {
   const s = clone(state);
+  const phone = normalizePartyPhone(input.supplierPhone || '');
+  if (!phone) throw new Error('Enter the supplier mobile number (10 digits)');
   const name = input.supplierName.trim();
-  if (!name) throw new Error('Supplier name is required');
   if (input.items.length === 0) throw new Error('Add at least one item');
 
-  let supplier = s.suppliers.find((x) => x.name.toLowerCase() === name.toLowerCase());
+  let supplier = s.suppliers.find((x) => normalizePartyPhone(x.phone) === phone);
   if (!supplier) {
-    supplier = { id: uid('sup'), name, phone: input.supplierPhone || '', address: '' };
+    supplier = { id: uid('sup'), name: name || phone, phone, address: '' };
     s.suppliers.push(supplier);
+  } else if (name && supplier.name === supplier.phone) {
+    supplier.name = name;
   }
 
   const items: PurchaseItem[] = input.items.map((it) => {
     const product = s.products.find((p) => p.id === it.productId);
     if (!product) throw new Error('One of the selected products no longer exists');
-    if (!(it.qty > 0)) throw new Error(`Qty must be more than 0 for ${product.name}`);
-    if (it.rate < 0) throw new Error(`Rate cannot be negative for ${product.name}`);
+    if (product.archived) throw new Error(`${product.name} is archived and cannot be purchased. Unarchive it by importing or ask the owner.`);
+    const { qty, rate } = validateItemNumbers(product, it.qty, it.rate);
     return {
       productId: product.id,
       productName: product.name,
-      qty: it.qty,
-      rate: it.rate,
-      amount: round2(it.qty * it.rate),
+      qty,
+      rate,
+      amount: round2(qty * rate),
     };
   });
 
   const subtotal = round2(items.reduce((a, i) => a + i.amount, 0));
-  const discount = Math.min(Math.max(input.discount || 0, 0), subtotal);
-  const total = round2(subtotal - discount);
-  const paid = Math.min(Math.max(input.paid || 0, 0), total);
+  const { discount, total, paid, paymentMode } = validateBillMoney(
+    subtotal, input.discount, input.paid, input.paymentMode,
+  );
 
   const purchase: Purchase = {
     id: uid('pur'),
     supplierId: supplier.id,
     supplierName: supplier.name,
-    date: input.date || todayStr(),
-    billNo: input.billNo.trim() || '-',
+    date: validDateOrToday(input.date),
+    billNo: String(input.billNo || '').trim() || '-',
     items,
     subtotal,
     discount,
     total,
     paid,
-    paymentMode: input.paymentMode,
+    paymentMode,
     status: 'active',
     createdBy: input.createdBy,
   };
@@ -383,7 +635,7 @@ export function addPurchase(state: State, input: PurchaseInput): { state: State;
 export function voidPurchase(state: State, purchaseId: string): State {
   const s = clone(state);
   const purchase = s.purchases.find((p) => p.id === purchaseId);
-  if (!purchase || purchase.status === 'void') throw new Error('Purchase not found or already void');
+  if (!purchase || purchase.status !== 'active') throw new Error('Only an active purchase can be voided');
   for (const it of purchase.items) {
     const product = s.products.find((p) => p.id === it.productId);
     if (product && product.stock < it.qty) {
@@ -406,6 +658,8 @@ export function voidPurchase(state: State, purchaseId: string): State {
 // ---------- sales ----------
 
 export interface SaleInput {
+  estimateId?: string;
+  priceBasis?: 'estimate' | 'current';
   customerName: string;
   customerPhone: string;
   date: string;
@@ -418,24 +672,49 @@ export interface SaleInput {
 
 export function addSale(state: State, input: SaleInput): { state: State; sale: Sale } {
   const s = clone(state);
+  s.estimates = s.estimates || [];
   if (input.items.length === 0) throw new Error('Add at least one item');
+  let estimate: Estimate | undefined;
+  if (input.estimateId) {
+    estimate = s.estimates.find((e) => e.id === input.estimateId);
+    if (!estimate) throw new Error('Estimate not found');
+    if (estimate.status === 'converted') {
+      throw new Error(`This estimate is already converted to invoice ${estimate.convertedBillNo || ''}`.trim());
+    }
+    if (estimate.status === 'cancelled') {
+      throw new Error('This estimate is cancelled and cannot be converted');
+    }
+    if (normalizePartyPhone(input.customerPhone) !== normalizePartyPhone(estimate.customerPhone)) {
+      throw new Error('This estimate belongs to a different customer mobile number. Convert it for the same customer, or make a new invoice.');
+    }
+  }
 
-  // Merge duplicate product rows before checking stock.
+  // Merge duplicate rows only when the rate is also the same. The same
+  // product at two rates must stay two lines with both rates honoured.
   const merged = new Map<string, { productId: string; qty: number; rate: number }>();
   for (const it of input.items) {
-    const prev = merged.get(it.productId);
-    if (prev) prev.qty = round2(prev.qty + it.qty);
-    else merged.set(it.productId, { ...it });
+    const product = s.products.find((p) => p.id === it.productId);
+    if (!product) throw new Error('One of the selected products no longer exists');
+    if (product.archived) throw new Error(`${product.name} is archived and cannot be sold`);
+    const { qty, rate } = validateItemNumbers(product, it.qty, it.rate);
+    const key = `${it.productId}|${rate}`;
+    const prev = merged.get(key);
+    if (prev) prev.qty = round2(prev.qty + qty);
+    else merged.set(key, { productId: it.productId, qty, rate });
+  }
+  const qtyByProduct = new Map<string, number>();
+  for (const it of merged.values()) {
+    qtyByProduct.set(it.productId, round2((qtyByProduct.get(it.productId) || 0) + it.qty));
+  }
+  for (const [productId, qty] of qtyByProduct) {
+    const product = s.products.find((p) => p.id === productId)!;
+    if (qty > product.stock) {
+      throw new Error(`Only ${product.stock} ${product.unit} of ${product.name} in stock. Reduce qty.`);
+    }
   }
 
   const items: SaleItem[] = [...merged.values()].map((it) => {
-    const product = s.products.find((p) => p.id === it.productId);
-    if (!product) throw new Error('One of the selected products no longer exists');
-    if (!(it.qty > 0)) throw new Error(`Qty must be more than 0 for ${product.name}`);
-    if (it.qty > product.stock) {
-      throw new Error(`Only ${product.stock} ${product.unit} of ${product.name} in stock. Reduce qty.`);
-    }
-    if (it.rate < 0) throw new Error(`Rate cannot be negative for ${product.name}`);
+    const product = s.products.find((p) => p.id === it.productId)!;
     return {
       productId: product.id,
       productName: product.name,
@@ -447,26 +726,26 @@ export function addSale(state: State, input: SaleInput): { state: State; sale: S
   });
 
   const subtotal = round2(items.reduce((a, i) => a + i.amount, 0));
-  const discount = Math.min(Math.max(input.discount || 0, 0), subtotal);
-  const total = round2(subtotal - discount);
-  const paid = Math.min(Math.max(input.paid || 0, 0), total);
+  const { discount, total, paid, paymentMode } = validateBillMoney(
+    subtotal, input.discount, input.paid, input.paymentMode,
+  );
 
-  const custName = input.customerName.trim() || 'Walk-in customer';
-  let customerId: string | null = null;
-  if (input.customerName.trim()) {
-    let customer = s.customers.find(
-      (c) =>
-        c.name.toLowerCase() === custName.toLowerCase() &&
-        (!input.customerPhone || !c.phone || c.phone === input.customerPhone),
-    );
-    if (!customer) {
-      customer = { id: uid('cus'), name: custName, phone: input.customerPhone || '', address: '' };
-      s.customers.push(customer);
-    } else if (input.customerPhone && !customer.phone) {
-      customer.phone = input.customerPhone;
-    }
-    customerId = customer.id;
+  const phone = normalizePartyPhone(input.customerPhone || '');
+  if (!phone) throw new Error('Enter the customer mobile number (10 digits)');
+  let customer = s.customers.find((c) => normalizePartyPhone(c.phone) === phone);
+  if (!customer) {
+    customer = {
+      id: uid('cus'),
+      name: input.customerName.trim() || phone,
+      phone,
+      address: '',
+    };
+    s.customers.push(customer);
+  } else if (input.customerName.trim() && customer.name === customer.phone) {
+    customer.name = input.customerName.trim();
   }
+  const custName = customer.name;
+  const customerId: string | null = customer.id;
 
   const billNo = `${s.settings.invoicePrefix}${String(s.settings.nextBillSeq).padStart(4, '0')}`;
   s.settings.nextBillSeq += 1;
@@ -476,16 +755,17 @@ export function addSale(state: State, input: SaleInput): { state: State; sale: S
     billNo,
     customerId,
     customerName: custName,
-    customerPhone: input.customerPhone || '',
-    date: input.date || todayStr(),
+    customerPhone: phone,
+    date: validDateOrToday(input.date),
     items,
     subtotal,
     discount,
     total,
     paid,
-    paymentMode: input.paymentMode,
+    paymentMode,
     status: 'active',
     createdBy: input.createdBy,
+    estimateId: input.estimateId || null,
   };
 
   for (const it of items) {
@@ -494,13 +774,19 @@ export function addSale(state: State, input: SaleInput): { state: State; sale: S
     addMovement(s, product, sale.date, 'sale', -it.qty, it.rate, `Sale ${sale.billNo}`);
   }
   s.sales.push(sale);
+  if (estimate) {
+    estimate.status = 'converted';
+    estimate.convertedSaleId = sale.id;
+    estimate.convertedBillNo = sale.billNo;
+    estimate.conversionBasis = input.priceBasis || 'estimate';
+  }
   return { state: s, sale };
 }
 
 export function voidSale(state: State, saleId: string): State {
   const s = clone(state);
   const sale = s.sales.find((x) => x.id === saleId);
-  if (!sale || sale.status === 'void') throw new Error('Sale not found or already void');
+  if (!sale || sale.status !== 'active') throw new Error('Only an active sale can be voided');
   sale.status = 'void';
   for (const it of sale.items) {
     const product = s.products.find((p) => p.id === it.productId);
@@ -513,39 +799,67 @@ export function voidSale(state: State, saleId: string): State {
 
 // ---------- expenses / parties / payments ----------
 
+function cleanExpense(input: Omit<Expense, 'id'>): Omit<Expense, 'id'> {
+  const category = String(input.category || '').trim();
+  if (!category) throw new Error('Expense category is required');
+  const paymentMode = String(input.paymentMode || '').trim();
+  if (!PAYMENT_MODES.includes(paymentMode) || paymentMode === 'Credit') {
+    throw new Error('Choose how the expense was paid (Cash, UPI, Card or Bank Transfer)');
+  }
+  return {
+    date: validDateOrToday(input.date),
+    category,
+    amount: assertPositive(input.amount, 'Expense amount'),
+    paymentMode,
+    note: String(input.note || '').trim(),
+    createdBy: String(input.createdBy || ''),
+  };
+}
+
 export function addExpense(state: State, input: Omit<Expense, 'id'>): State {
   const s = clone(state);
-  if (!(input.amount > 0)) throw new Error('Expense amount must be more than 0');
-  s.expenses.push({ ...input, id: uid('exp') });
+  s.expenses.push({ ...cleanExpense(input), id: uid('exp') });
   return s;
 }
 
 export function updateExpense(state: State, id: string, patch: Partial<Expense>): State {
   const s = clone(state);
   const e = s.expenses.find((x) => x.id === id);
-  if (e) Object.assign(e, patch);
+  if (!e) throw new Error('Expense not found');
+  const merged = cleanExpense({ ...e, ...patch, id: undefined } as Omit<Expense, 'id'>);
+  Object.assign(e, merged);
   return s;
 }
 
 export function deleteExpense(state: State, id: string): State {
   const s = clone(state);
+  if (!s.expenses.some((x) => x.id === id)) throw new Error('Expense not found');
   s.expenses = s.expenses.filter((x) => x.id !== id);
   return s;
 }
 
 export function addParty(state: State, type: 'supplier' | 'customer', input: Omit<Party, 'id'>): State {
   const s = clone(state);
-  const list = type === 'supplier' ? s.suppliers : s.customers;
-  if (list.some((p) => p.name.toLowerCase() === input.name.trim().toLowerCase())) {
-    throw new Error('A party with this name already exists');
+  const phone = normalizePartyPhone(input.phone || '');
+  if (!phone) {
+    throw new Error(`Enter the ${type} mobile number (10 digits)`);
   }
-  list.push({ ...input, name: input.name.trim(), id: uid(type === 'supplier' ? 'sup' : 'cus') });
+  const list = type === 'supplier' ? s.suppliers : s.customers;
+  if (list.some((p) => normalizePartyPhone(p.phone) === phone)) {
+    throw new Error(`A ${type} with this mobile number already exists`);
+  }
+  list.push({
+    ...input,
+    name: input.name.trim() || phone,
+    phone,
+    id: uid(type === 'supplier' ? 'sup' : 'cus'),
+  });
   return s;
 }
 
 /** Due left on one bill after its initial paid amount + later payments. */
 export function billDue(state: State, bill: Purchase | Sale): number {
-  if (bill.status === 'void') return 0;
+  if (bill.status !== 'active') return 0;
   const later = state.payments.filter((p) => p.billId === bill.id).reduce((a, p) => a + p.amount, 0);
   return round2(Math.max(bill.total - bill.paid - later, 0));
 }
@@ -567,7 +881,12 @@ export function recordPayment(
   },
 ): State {
   const s = clone(state);
-  if (!(input.amount > 0)) throw new Error('Payment amount must be more than 0');
+  const amount = assertPositive(input.amount, 'Payment amount');
+  const mode = String(input.mode || '').trim();
+  if (!PAYMENT_MODES.includes(mode) || mode === 'Credit') {
+    throw new Error('Choose how the payment was received/paid (Cash, UPI, Card or Bank Transfer)');
+  }
+  const date = validDateOrToday(input.date);
   const party = (input.partyType === 'supplier' ? s.suppliers : s.customers).find((p) => p.id === input.partyId);
   if (!party) throw new Error('Party not found');
 
@@ -580,11 +899,14 @@ export function recordPayment(
     .sort((a, b) => a.date.localeCompare(b.date));
 
   const targets = input.billId ? bills.filter((b) => b.id === input.billId) : bills;
+  if (input.billId && targets.length === 0) {
+    throw new Error('This bill has no due amount pending for this party');
+  }
   const totalDue = targets.reduce((a, b) => a + billDue(s, b), 0);
   if (totalDue <= 0) throw new Error('No due amount pending for this party');
-  if (input.amount > totalDue) throw new Error(`Amount is more than total due (${fmtMoney(totalDue)})`);
+  if (amount > totalDue) throw new Error(`Amount is more than total due (${fmtMoney(totalDue)})`);
 
-  let remaining = input.amount;
+  let remaining = amount;
   for (const bill of targets) {
     if (remaining <= 0) break;
     const due = billDue(s, bill);
@@ -597,9 +919,9 @@ export function recordPayment(
       partyName: party.name,
       billId: bill.id,
       billNo: bill.billNo,
-      date: input.date || todayStr(),
+      date,
       amount: alloc,
-      mode: input.mode,
+      mode,
       note: input.note || '',
     });
     remaining = round2(remaining - alloc);
@@ -617,18 +939,51 @@ export interface PartySummary {
 
 export function partySummaries(state: State, type: 'supplier' | 'customer'): PartySummary[] {
   const parties = type === 'supplier' ? state.suppliers : state.customers;
+  const paidByBill = new Map<string, number>();
+  for (const payment of state.payments) {
+    paidByBill.set(payment.billId, round2((paidByBill.get(payment.billId) || 0) + payment.amount));
+  }
+  const billsByParty = new Map<string, (Purchase | Sale)[]>();
+  const allBills: (Purchase | Sale)[] = type === 'supplier' ? state.purchases : state.sales;
+  for (const bill of allBills) {
+    if (bill.status !== 'active') continue;
+    const partyId = type === 'supplier'
+      ? (bill as Purchase).supplierId
+      : (bill as Sale).customerId;
+    if (!partyId) continue;
+    const rows = billsByParty.get(partyId) || [];
+    rows.push(bill);
+    billsByParty.set(partyId, rows);
+  }
   return parties
     .map((party) => {
-      const bills: (Purchase | Sale)[] = (
-        type === 'supplier'
-          ? state.purchases.filter((p) => p.supplierId === party.id)
-          : state.sales.filter((x) => x.customerId === party.id)
-      ).filter((b) => b.status === 'active');
+      const bills = billsByParty.get(party.id) || [];
       const totalBilled = round2(bills.reduce((a, b) => a + b.total, 0));
-      const due = round2(bills.reduce((a, b) => a + billDue(state, b), 0));
+      const due = round2(bills.reduce(
+        (a, b) => a + Math.max(b.total - b.paid - (paidByBill.get(b.id) || 0), 0),
+        0,
+      ));
       return { party, totalBilled, totalPaid: round2(totalBilled - due), due, billCount: bills.length };
     })
     .sort((a, b) => b.due - a.due || a.party.name.localeCompare(b.party.name));
+}
+
+/** Due for one party without summarising every party (billing-screen use). */
+export function partyDue(
+  state: State,
+  type: 'supplier' | 'customer',
+  partyId: string,
+): number {
+  const paidByBill = new Map<string, number>();
+  for (const payment of state.payments) {
+    paidByBill.set(payment.billId, round2((paidByBill.get(payment.billId) || 0) + payment.amount));
+  }
+  const bills: (Purchase | Sale)[] = type === 'supplier'
+    ? state.purchases.filter((x) => x.supplierId === partyId)
+    : state.sales.filter((x) => x.customerId === partyId);
+  return round2(bills
+    .filter((b) => b.status === 'active')
+    .reduce((a, b) => a + Math.max(b.total - b.paid - (paidByBill.get(b.id) || 0), 0), 0));
 }
 
 // ---------- reports ----------
@@ -700,6 +1055,20 @@ export function profitLoss(state: State, from: string, to: string): ProfitLoss {
   };
 }
 
+export function lastPurchaseRates(state: State): Map<string, number> {
+  const best = new Map<string, { date: string; seq: number; rate: number }>();
+  state.purchases.forEach((purchase, seq) => {
+    if (purchase.status !== 'active') return;
+    for (const item of purchase.items) {
+      const prev = best.get(item.productId);
+      if (!prev || purchase.date > prev.date || (purchase.date === prev.date && seq > prev.seq)) {
+        best.set(item.productId, { date: purchase.date, seq, rate: item.rate });
+      }
+    }
+  });
+  return new Map([...best.entries()].map(([id, row]) => [id, row.rate]));
+}
+
 export function lastPurchaseRate(state: State, productId: string): number | null {
   const purchases = state.purchases
     .filter((p) => p.status === 'active' && p.items.some((i) => i.productId === productId))
@@ -722,13 +1091,14 @@ function baseUsers(): User[] {
 
 function baseSettings(): Settings {
   return {
-    shopName: 'Shree Hardware Store',
+    shopName: 'RTC Hardware',
     phone: '98765 43210',
     address: 'Shop No. 12, Main Market Road',
     gstin: '',
     invoicePrefix: 'INV-',
     defaultLowStock: 10,
     nextBillSeq: 1,
+    nextEstimateSeq: 1,
     receiptSize: 'a4',
     lastBackupAt: null,
     setupDismissed: false,
@@ -740,11 +1110,13 @@ export function emptyState(): State {
   return {
     version: 1,
     users: baseUsers(),
+    categories: [],
     products: [],
     suppliers: [],
     customers: [],
     purchases: [],
     sales: [],
+    estimates: [],
     expenses: [],
     payments: [],
     movements: [],
@@ -761,20 +1133,20 @@ export function seedState(): State {
   let s = emptyState();
 
   const defs: (ProductInput & { key: string })[] = [
-    { key: 'cement', name: 'Cement 50kg Bag', code: 'CEM-50', category: 'Cement & Sand', brand: 'UltraTech', unit: 'bag', sellingPrice: 420, openingStock: 40, openingCost: 350, lowStockQty: 30 },
-    { key: 'tmt', name: 'TMT Steel Rod 12mm', code: 'STL-12', category: 'Steel', brand: 'Tata Tiscon', unit: 'kg', sellingPrice: 78, openingStock: 500, openingCost: 64, lowStockQty: 200 },
-    { key: 'paint', name: 'Wall Paint 10L', code: 'PNT-10', category: 'Paint', brand: 'Asian Paints', unit: 'pcs', sellingPrice: 2650, openingStock: 12, openingCost: 2100, lowStockQty: 6 },
-    { key: 'pvc', name: 'PVC Pipe 1 inch (3m)', code: 'PVC-1', category: 'Plumbing', brand: 'Supreme', unit: 'pcs', sellingPrice: 340, openingStock: 60, openingCost: 255, lowStockQty: 20 },
-    { key: 'drill', name: 'Drill Machine 13mm', code: 'TLS-DRL', category: 'Tools', brand: 'Bosch', unit: 'pcs', sellingPrice: 3450, openingStock: 6, openingCost: 2750, lowStockQty: 6 },
-    { key: 'screws', name: 'Screws Box (100 pcs)', code: 'SCR-100', category: 'Fittings', brand: 'Generic', unit: 'box', sellingPrice: 180, openingStock: 80, openingCost: 110, lowStockQty: 25 },
-    { key: 'ply', name: 'Plywood Sheet 8x4 ft', code: 'PLY-84', category: 'Wood', brand: 'Century', unit: 'pcs', sellingPrice: 2850, openingStock: 15, openingCost: 2300, lowStockQty: 8 },
-    { key: 'tap', name: 'Tap / Faucet', code: 'PLB-TAP', category: 'Plumbing', brand: 'Jaquar', unit: 'pcs', sellingPrice: 850, openingStock: 25, openingCost: 590, lowStockQty: 10 },
-    { key: 'wire', name: 'Copper Wire Coil 90m', code: 'ELC-W90', category: 'Electrical', brand: 'Polycab', unit: 'pcs', sellingPrice: 1850, openingStock: 18, openingCost: 1420, lowStockQty: 8 },
-    { key: 'hammer', name: 'Claw Hammer', code: 'TLS-HMR', category: 'Tools', brand: 'Taparia', unit: 'pcs', sellingPrice: 420, openingStock: 20, openingCost: 290, lowStockQty: 8 },
-    { key: 'tiles', name: 'Floor Tiles Box', code: 'TIL-BX', category: 'Tiles', brand: 'Kajaria', unit: 'box', sellingPrice: 950, openingStock: 45, openingCost: 720, lowStockQty: 15 },
-    { key: 'putty', name: 'Wall Putty 20kg', code: 'PUT-20', category: 'Paint', brand: 'Birla', unit: 'bag', sellingPrice: 780, openingStock: 30, openingCost: 610, lowStockQty: 12 },
-    { key: 'valve', name: 'Angle Valve', code: 'PLB-AV', category: 'Plumbing', brand: 'Jaquar', unit: 'pcs', sellingPrice: 380, openingStock: 35, openingCost: 250, lowStockQty: 12 },
-    { key: 'bulb', name: 'LED Bulb 9W', code: 'ELC-LED9', category: 'Electrical', brand: 'Philips', unit: 'pcs', sellingPrice: 140, openingStock: 120, openingCost: 85, lowStockQty: 40 },
+    { key: 'cement', name: 'Cement 50kg Bag', code: '101', category: 'Cement & Sand', brand: 'UltraTech', unit: 'bag', sellingPrice: 420, openingStock: 40, openingCost: 350, lowStockQty: 30 },
+    { key: 'tmt', name: 'TMT Steel Rod 12mm', code: '102', category: 'Steel', brand: 'Tata Tiscon', unit: 'kg', sellingPrice: 78, openingStock: 500, openingCost: 64, lowStockQty: 200 },
+    { key: 'paint', name: 'Wall Paint 10L', code: '103', category: 'Paint', brand: 'Asian Paints', unit: 'pcs', sellingPrice: 2650, openingStock: 12, openingCost: 2100, lowStockQty: 6 },
+    { key: 'pvc', name: 'PVC Pipe 1 inch (3m)', code: '104', category: 'Plumbing', brand: 'Supreme', unit: 'pcs', sellingPrice: 340, openingStock: 60, openingCost: 255, lowStockQty: 20 },
+    { key: 'drill', name: 'Drill Machine 13mm', code: '105', category: 'Tools', brand: 'Bosch', unit: 'pcs', sellingPrice: 3450, openingStock: 6, openingCost: 2750, lowStockQty: 6 },
+    { key: 'screws', name: 'Screws Box (100 pcs)', code: '106', category: 'Fittings', brand: 'Generic', unit: 'box', sellingPrice: 180, openingStock: 80, openingCost: 110, lowStockQty: 25 },
+    { key: 'ply', name: 'Plywood Sheet 8x4 ft', code: '107', category: 'Wood', brand: 'Century', unit: 'pcs', sellingPrice: 2850, openingStock: 15, openingCost: 2300, lowStockQty: 8 },
+    { key: 'tap', name: 'Tap / Faucet', code: '108', category: 'Plumbing', brand: 'Jaquar', unit: 'pcs', sellingPrice: 850, openingStock: 25, openingCost: 590, lowStockQty: 10 },
+    { key: 'wire', name: 'Copper Wire Coil 90m', code: '109', category: 'Electrical', brand: 'Polycab', unit: 'pcs', sellingPrice: 1850, openingStock: 18, openingCost: 1420, lowStockQty: 8 },
+    { key: 'hammer', name: 'Claw Hammer', code: '110', category: 'Tools', brand: 'Taparia', unit: 'pcs', sellingPrice: 420, openingStock: 20, openingCost: 290, lowStockQty: 8 },
+    { key: 'tiles', name: 'Floor Tiles Box', code: '111', category: 'Tiles', brand: 'Kajaria', unit: 'box', sellingPrice: 950, openingStock: 45, openingCost: 720, lowStockQty: 15 },
+    { key: 'putty', name: 'Wall Putty 20kg', code: '112', category: 'Paint', brand: 'Birla', unit: 'bag', sellingPrice: 780, openingStock: 30, openingCost: 610, lowStockQty: 12 },
+    { key: 'valve', name: 'Angle Valve', code: '113', category: 'Plumbing', brand: 'Jaquar', unit: 'pcs', sellingPrice: 380, openingStock: 35, openingCost: 250, lowStockQty: 12 },
+    { key: 'bulb', name: 'LED Bulb 9W', code: '114', category: 'Electrical', brand: 'Philips', unit: 'pcs', sellingPrice: 140, openingStock: 120, openingCost: 85, lowStockQty: 40 },
   ];
   for (const d of defs) {
     const { key, ...input } = d;
@@ -792,8 +1164,14 @@ export function seedState(): State {
     mode = 'Bank Transfer',
   ) => {
     const total = items.reduce((a, [, q, r]) => a + q * r, 0);
+    const supplierPhones: Record<string, string> = {
+      'Patel Building Materials': '98110 22334',
+      'Sharma Traders': '98220 33445',
+      'National Hardware Distributors': '98330 44556',
+    };
     s = addPurchase(s, {
       supplierName,
+      supplierPhone: supplierPhones[supplierName] || '98440 55667',
       date: daysAgoStr(daysAgo),
       billNo,
       items: items.map(([k, qty, rate]) => ({ productId: id(k), qty, rate })),
@@ -841,22 +1219,22 @@ export function seedState(): State {
 
   // Sales spread over the last 3 weeks, every day of the last week, incl. today.
   sell(19, 'Ramesh Contractor', '98200 11223', [['cement', 30, 420], ['tmt', 200, 78]], 1, 'UPI');
-  sell(17, '', '', [['bulb', 10, 140], ['screws', 2, 180]], 1);
+  sell(17, 'Amit Verma', '98111 22233', [['bulb', 10, 140], ['screws', 2, 180]], 1);
   sell(15, 'Sunita Devi', '99301 44556', [['paint', 2, 2650], ['putty', 3, 780]], 0.5);
   sell(13, 'Imran Sheikh', '98195 77889', [['pvc', 25, 340], ['tap', 4, 850], ['valve', 6, 380]], 1, 'UPI');
   sell(11, 'Ramesh Contractor', '98200 11223', [['ply', 6, 2850], ['screws', 5, 180]], 0.6);
-  sell(9, '', '', [['hammer', 2, 420], ['drill', 1, 3450]], 1, 'Card');
+  sell(9, 'Vijay Yadav', '98222 33344', [['hammer', 2, 420], ['drill', 1, 3450]], 1, 'Card');
   sell(7, 'Kiran Patil', '97690 22334', [['tiles', 18, 950], ['cement', 20, 420]], 0.5);
-  sell(6, '', '', [['wire', 3, 1850], ['bulb', 24, 140]], 1, 'UPI');
+  sell(6, 'Amit Verma', '98111 22233', [['wire', 3, 1850], ['bulb', 24, 140]], 1, 'UPI');
   sell(5, 'Sunita Devi', '99301 44556', [['paint', 3, 2600], ['putty', 5, 780]], 1, 'UPI', 200);
   sell(4, 'Imran Sheikh', '98195 77889', [['pvc', 30, 335], ['valve', 10, 380]], 0.7);
-  sell(3, '', '', [['cement', 15, 420], ['screws', 4, 180], ['hammer', 1, 420]], 1);
+  sell(3, 'Deepak Kumar', '98333 44455', [['cement', 15, 420], ['screws', 4, 180], ['hammer', 1, 420]], 1);
   sell(2, 'Ramesh Contractor', '98200 11223', [['tmt', 350, 77], ['cement', 40, 418]], 0.5, 'Bank Transfer');
   sell(2, 'Ramesh Contractor', '98200 11223', [['ply', 14, 2820], ['drill', 5, 3400]], 0.6, 'UPI');
   sell(1, 'Kiran Patil', '97690 22334', [['tiles', 12, 940], ['putty', 4, 780]], 1, 'UPI');
-  sell(1, '', '', [['bulb', 15, 140], ['tap', 2, 850]], 1);
+  sell(1, 'Vijay Yadav', '98222 33344', [['bulb', 15, 140], ['tap', 2, 850]], 1);
   sell(0, 'Imran Sheikh', '98195 77889', [['pvc', 12, 340], ['valve', 8, 380]], 1, 'UPI');
-  sell(0, '', '', [['cement', 10, 420], ['screws', 3, 180], ['bulb', 6, 140]], 1);
+  sell(0, 'Deepak Kumar', '98333 44455', [['cement', 10, 420], ['screws', 3, 180], ['bulb', 6, 140]], 1);
 
   const expenses: [number, string, number, string, string][] = [
     [18, 'Rent', 15000, 'Bank Transfer', 'Shop rent for the month'],
@@ -887,6 +1265,36 @@ export function seedState(): State {
     } catch { /* seed safety */ }
   }
 
+  // Demo estimates: one old (expired, cement rate differs from today's
+  // selling price so the rate-change flag shows on convert), two open.
+  s = addEstimate(s, {
+    customerName: 'Ramesh Contractor', customerPhone: '98200 11223',
+    date: daysAgoStr(10), validityDays: 7,
+    items: [
+      { productId: id('cement'), qty: 50, rate: 400 },
+      { productId: id('tmt'), qty: 300, rate: 74 },
+    ],
+    discount: 0, createdBy: 'owner',
+  }).state;
+  s = addEstimate(s, {
+    customerName: 'Sunita Devi', customerPhone: '99301 44556',
+    date: daysAgoStr(3), validityDays: 7,
+    items: [
+      { productId: id('paint'), qty: 4, rate: 2650 },
+      { productId: id('putty'), qty: 6, rate: 780 },
+    ],
+    discount: 500, createdBy: 'employee',
+  }).state;
+  s = addEstimate(s, {
+    customerName: '', customerPhone: '98195 77889',
+    date: todayStr(), validityDays: 7,
+    items: [
+      { productId: id('pvc'), qty: 20, rate: 340 },
+      { productId: id('tap'), qty: 6, rate: 850 },
+    ],
+    discount: 0, createdBy: 'employee',
+  }).state;
+
   // Opening-stock movements were stamped today by addProduct; backdate them.
   for (const m of s.movements) {
     if (m.type === 'opening') m.date = daysAgoStr(21);
@@ -902,7 +1310,7 @@ export function seedState(): State {
 
 /** Discount in rupees from either a ₹ value or a % of subtotal. */
 export function discountAmount(subtotal: number, value: number, mode: 'rs' | 'pct'): number {
-  if (!(value > 0) || subtotal <= 0) return 0;
+  if (!Number.isFinite(subtotal) || !Number.isFinite(value) || !(value > 0) || subtotal <= 0) return 0;
   const amt = mode === 'pct' ? (subtotal * Math.min(value, 100)) / 100 : value;
   return round2(Math.min(amt, subtotal));
 }
@@ -916,40 +1324,32 @@ export function suggestedReorderQty(product: Product): number {
 export function lastSupplierForProduct(
   state: State,
   productId: string,
-): { supplierName: string; rate: number } | null {
+): { supplierName: string; supplierPhone: string; rate: number } | null {
   const purchases = state.purchases
     .filter((p) => p.status === 'active' && p.items.some((i) => i.productId === productId))
     .sort((a, b) => b.date.localeCompare(a.date));
   for (const p of purchases) {
     const it = p.items.find((i) => i.productId === productId);
-    if (it) return { supplierName: p.supplierName, rate: it.rate };
+    if (it) {
+      const supplier = state.suppliers.find((x) => x.id === p.supplierId);
+      return {
+        supplierName: p.supplierName,
+        supplierPhone: supplier?.phone || '',
+        rate: it.rate,
+      };
+    }
   }
   return null;
-}
-
-/** Top sellers by qty (for tap-to-add fast billing). Falls back to any stocked products. */
-export function fastMovingProducts(state: State, limit = 6): { product: Product; qtySold: number }[] {
-  const sold = new Map<string, number>();
-  for (const sale of state.sales) {
-    if (sale.status !== 'active') continue;
-    for (const it of sale.items) sold.set(it.productId, (sold.get(it.productId) || 0) + it.qty);
-  }
-  const active = state.products.filter((p) => !p.archived);
-  const ranked = active
-    .map((product) => ({ product, qtySold: sold.get(product.id) || 0 }))
-    .sort((a, b) => b.qtySold - a.qtySold || a.product.name.localeCompare(b.product.name));
-  const withSales = ranked.filter((r) => r.qtySold > 0);
-  return (withSales.length >= 3 ? withSales : ranked).slice(0, limit);
 }
 
 /** Most recent named customers, for quick-pick on the sale form. */
 export function recentCustomers(state: State, limit = 5): { name: string; phone: string }[] {
   const seen = new Set<string>();
   const out: { name: string; phone: string }[] = [];
-  const sales = [...state.sales].sort((a, b) => b.date.localeCompare(a.date) || b.billNo.localeCompare(a.billNo));
+  const sales = state.sales.filter((x) => x.status === 'active').sort((a, b) => b.date.localeCompare(a.date) || b.billNo.localeCompare(a.billNo));
   for (const s of sales) {
-    if (!s.customerName || s.customerName === 'Walk-in customer') continue;
-    const key = s.customerName.toLowerCase();
+    if (!s.customerPhone && (!s.customerName || s.customerName === 'Walk-in customer')) continue;
+    const key = normalizePartyPhone(s.customerPhone) || s.customerName.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({ name: s.customerName, phone: s.customerPhone || '' });
@@ -958,17 +1358,15 @@ export function recentCustomers(state: State, limit = 5): { name: string; phone:
   return out;
 }
 
-/** Normalise an Indian phone number for wa.me (10 digits -> 91 prefix). */
+/** Normalise an Indian mobile number for wa.me (10 digits -> 91 prefix). */
 export function normalizePhone(phone: string): string {
-  let digits = (phone || '').replace(/\D/g, '');
-  if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
-  if (digits.length === 10) digits = '91' + digits;
-  return digits;
+  const mobile = normalizePartyPhone(phone);
+  return mobile ? `91${mobile}` : '';
 }
 
 export function whatsappLink(phone: string, text: string): string | null {
   const digits = normalizePhone(phone);
-  if (digits.length < 11) return null;
+  if (!digits) return null;
   return `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
 }
 
@@ -978,6 +1376,7 @@ export function billShareText(state: State, sale: Sale): string {
   const lines = [
     `*${state.settings.shopName}*`,
     state.settings.phone ? `Phone: ${state.settings.phone}` : '',
+    ...(sale.status !== 'active' ? [`*${sale.status.toUpperCase()} BILL — not payable*`] : []),
     `Bill ${sale.billNo} · ${fmtDate(sale.date)}`,
     `Customer: ${sale.customerName}`,
     '--------------------------',
@@ -986,8 +1385,12 @@ export function billShareText(state: State, sale: Sale): string {
     `Subtotal: ${fmtMoney(sale.subtotal)}`,
     ...(sale.discount > 0 ? [`Discount: -${fmtMoney(sale.discount)}`] : []),
     `*Total: ${fmtMoney(sale.total)}*`,
-    `Paid (${sale.paymentMode}): ${fmtMoney(round2(sale.total - due))}`,
-    ...(due > 0 ? [`*Due: ${fmtMoney(due)}*`] : ['Paid in full. Thank you!']),
+    ...(sale.status === 'active'
+      ? [
+          `Paid (${sale.paymentMode}): ${fmtMoney(round2(sale.total - due))}`,
+          ...(due > 0 ? [`*Due: ${fmtMoney(due)}*`] : ['Paid in full. Thank you!']),
+        ]
+      : []),
   ];
   return lines.filter(Boolean).join('\n');
 }
@@ -1060,7 +1463,12 @@ export function dayClosing(state: State, date: string): DayClosing {
     purchasesPaid,
     purchasesTotal: round2(purchases.reduce((a, p) => a + p.total, 0)),
     netCash: round2(collectionTotal - expensesTotal - purchasesPaid),
-    duesCreated: round2(sales.reduce((a, s) => a + billDue(state, s), 0)),
+    duesCreated: round2(sales.reduce((a, s) => {
+      const paidByThatDay = state.payments
+        .filter((payment) => payment.billId === s.id && payment.date <= date)
+        .reduce((sum, payment) => sum + payment.amount, 0);
+      return a + Math.max(s.total - s.paid - paidByThatDay, 0);
+    }, 0)),
   };
 }
 
@@ -1095,6 +1503,16 @@ export interface HomeSummary {
   payable: number | null;
 }
 
+function totalDue(state: State, bills: (Purchase | Sale)[]): number {
+  const paidByBill = new Map<string, number>();
+  for (const payment of state.payments) {
+    paidByBill.set(payment.billId, round2((paidByBill.get(payment.billId) || 0) + payment.amount));
+  }
+  return round2(bills
+    .filter((b) => b.status === 'active')
+    .reduce((a, b) => a + Math.max(b.total - b.paid - (paidByBill.get(b.id) || 0), 0), 0));
+}
+
 /** The few numbers the mobile home shows. Detail lives in Reports/lists. */
 export function homeSummary(state: State, date: string, isOwner: boolean): HomeSummary {
   const sales = state.sales.filter((x) => x.status === 'active' && x.date === date);
@@ -1103,12 +1521,8 @@ export function homeSummary(state: State, date: string, isOwner: boolean): HomeS
     billsToday: sales.length,
     netProfitToday: isOwner ? profitLoss(state, date, date).netProfit : null,
     lowStockCount: state.products.filter((x) => !x.archived && x.stock <= x.lowStockQty).length,
-    receivable: isOwner
-      ? round2(state.sales.filter((x) => x.status === 'active').reduce((a, x) => a + billDue(state, x), 0))
-      : null,
-    payable: isOwner
-      ? round2(state.purchases.filter((x) => x.status === 'active').reduce((a, x) => a + billDue(state, x), 0))
-      : null,
+    receivable: isOwner ? totalDue(state, state.sales) : null,
+    payable: isOwner ? totalDue(state, state.purchases) : null,
   };
 }
 
@@ -1176,7 +1590,7 @@ export function setupChecklist(state: State): SetupStep[] {
   return [
     {
       key: 'shop', label: 'Set your shop name & phone', view: 'settings',
-      done: state.settings.shopName.trim() !== 'Shree Hardware Store' && !!state.settings.phone.trim(),
+      done: !!state.settings.shopName.trim() && !!state.settings.phone.trim(),
     },
     {
       key: 'password', label: 'Change the owner password', view: 'users',
@@ -1192,12 +1606,84 @@ export function setupChecklist(state: State): SetupStep[] {
   ];
 }
 
-/** Fill defaults for fields added after the first draft, so old data loads as-is. */
+/**
+ * Validate + fill defaults for backup/old local data. Malformed backups
+ * throw a plain error instead of crashing screens later or half-restoring.
+ */
 export function normalizeState(parsed: State): State {
-  const s = parsed;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('This backup file is not valid. Choose a backup exported from this system.');
+  }
+  const raw = parsed as unknown as Record<string, unknown>;
+  if (raw.version !== 1) {
+    throw new Error('This backup file is not valid. Choose a backup exported from this system.');
+  }
+  const arrayKeys = [
+    'users', 'products', 'suppliers', 'customers', 'purchases', 'sales',
+    'expenses', 'payments', 'movements',
+  ] as const;
+  for (const key of arrayKeys) {
+    if (!Array.isArray(raw[key])) {
+      throw new Error(`This backup file is missing ${key}. Nothing was restored.`);
+    }
+    if ((raw[key] as unknown[]).some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
+      throw new Error(`This backup file has invalid ${key}. Nothing was restored.`);
+    }
+  }
+  if (raw.estimates !== undefined && !Array.isArray(raw.estimates)) {
+    throw new Error('This backup file has invalid estimates. Nothing was restored.');
+  }
+  if (raw.categories !== undefined && !Array.isArray(raw.categories)) {
+    throw new Error('This backup file has invalid categories. Nothing was restored.');
+  }
+  if (!raw.settings || typeof raw.settings !== 'object' || Array.isArray(raw.settings)) {
+    throw new Error('This backup file is missing shop settings. Nothing was restored.');
+  }
+
+  const s = clone(parsed);
+  s.estimates = Array.isArray(s.estimates) ? s.estimates : [];
+  s.categories = Array.isArray(s.categories)
+    ? s.categories.filter((c) => typeof c === 'string')
+    : [];
   const hadSetupFlag = s.settings?.setupDismissed !== undefined;
   s.settings = { ...baseSettings(), ...s.settings };
   if (!['a4', '80mm', '58mm'].includes(s.settings.receiptSize || '')) s.settings.receiptSize = 'a4';
+  for (const key of ['shopName', 'phone', 'address', 'gstin', 'invoicePrefix'] as const) {
+    s.settings[key] = String(s.settings[key] || '');
+  }
+  if (!s.settings.shopName.trim()) s.settings.shopName = 'RTC Hardware';
+  if (!s.settings.invoicePrefix.trim()) s.settings.invoicePrefix = 'INV-';
+  s.settings.defaultLowStock = finiteNumber(s.settings.defaultLowStock)
+    ? Math.max(0, round2(s.settings.defaultLowStock))
+    : 10;
+
+  // Never reuse a bill/estimate number after restoring an older backup.
+  const seqFrom = (numbers: string[], prefix: string) => numbers.reduce((max, value) => {
+    const text = String(value || '');
+    if (!text.startsWith(prefix)) return max;
+    const suffix = text.slice(prefix.length);
+    return /^\d+$/.test(suffix) ? Math.max(max, Number(suffix)) : max;
+  }, 0);
+  const billSeq = seqFrom(s.sales.map((x) => x.billNo), s.settings.invoicePrefix);
+  const estimateSeq = seqFrom(s.estimates.map((x) => x.estimateNo), 'EST-');
+  s.settings.nextBillSeq = Math.max(
+    1,
+    finiteNumber(s.settings.nextBillSeq) ? Math.round(s.settings.nextBillSeq) : 1,
+    billSeq + 1,
+  );
+  s.settings.nextEstimateSeq = Math.max(
+    1,
+    finiteNumber(s.settings.nextEstimateSeq) ? Math.round(s.settings.nextEstimateSeq) : 1,
+    estimateSeq + 1,
+  );
+
+  s.categories = allCategories(s);
+  for (const party of [...s.suppliers, ...s.customers]) {
+    const normalized = normalizePartyPhone(party.phone || '');
+    if (normalized) party.phone = normalized;
+    party.name = String(party.name || party.phone || '');
+    party.address = String(party.address || '');
+  }
   if (!hadSetupFlag) {
     // Existing shops with data don't need the first-run checklist.
     s.settings.setupDismissed = s.products.length > 0;
@@ -1205,28 +1691,899 @@ export function normalizeState(parsed: State): State {
   return s;
 }
 
+
+
+// ---------- estimates ----------
+
+export interface EstimateInput {
+  customerName: string;
+  customerPhone: string;
+  date: string;
+  validityDays: number;
+  items: { productId: string; qty: number; rate: number }[];
+  discount: number;
+  createdBy: string;
+}
+
+function buildEstimateItems(s: State, input: EstimateInput): EstimateItem[] {
+  if (input.items.length === 0) throw new Error('Add at least one item');
+  const merged = new Map<string, { productId: string; qty: number; rate: number }>();
+  for (const it of input.items) {
+    const product = s.products.find((x) => x.id === it.productId);
+    if (!product) throw new Error('One of the selected products no longer exists');
+    const { qty, rate } = validateItemNumbers(product, it.qty, it.rate);
+    const key = `${it.productId}|${rate}`;
+    const prev = merged.get(key);
+    if (prev) prev.qty = round2(prev.qty + qty);
+    else merged.set(key, { productId: it.productId, qty, rate });
+  }
+  return [...merged.values()].map((it) => {
+    const product = s.products.find((x) => x.id === it.productId);
+    if (!product) throw new Error('One of the selected products no longer exists');
+    if (product.archived) throw new Error(`${product.name} is archived and cannot be added to an estimate`);
+    const { qty, rate } = validateItemNumbers(product, it.qty, it.rate);
+    return {
+      productId: product.id, productName: product.name,
+      qty, rate, amount: round2(qty * rate),
+    };
+  });
+}
+
+function upsertCustomerByPhone(s: State, name: string, phoneRaw: string): Party {
+  const phone = normalizePartyPhone(phoneRaw || '');
+  if (!phone) throw new Error('Enter the customer mobile number (10 digits)');
+  let customer = s.customers.find((c) => normalizePartyPhone(c.phone) === phone);
+  if (!customer) {
+    customer = { id: uid('cus'), name: name.trim() || phone, phone, address: '' };
+    s.customers.push(customer);
+  } else if (name.trim() && customer.name === customer.phone) {
+    customer.name = name.trim();
+  }
+  return customer;
+}
+
+/** Estimates never touch stock, dues or profit. */
+export function addEstimate(
+  state: State,
+  input: EstimateInput,
+): { state: State; estimate: Estimate } {
+  const s = clone(state);
+  s.estimates = s.estimates || [];
+  const customer = upsertCustomerByPhone(s, input.customerName, input.customerPhone);
+  const items = buildEstimateItems(s, input);
+  const subtotal = round2(items.reduce((a, i) => a + i.amount, 0));
+  const { discount, total } = validateEstimateMoney(subtotal, input.discount);
+  const validityDays = assertPositive(input.validityDays, 'Estimate validity days');
+  const seq = s.settings.nextEstimateSeq || 1;
+  s.settings.nextEstimateSeq = seq + 1;
+  const estimate: Estimate = {
+    id: uid('est'),
+    estimateNo: `EST-${String(seq).padStart(4, '0')}`,
+    customerId: customer.id,
+    customerName: customer.name,
+    customerPhone: customer.phone,
+    date: validDateOrToday(input.date),
+    validityDays: Math.max(1, Math.round(validityDays)),
+    items,
+    subtotal,
+    discount,
+    total,
+    status: 'open',
+    convertedSaleId: null,
+    convertedBillNo: null,
+    conversionBasis: null,
+    createdBy: input.createdBy,
+  };
+  s.estimates.push(estimate);
+  return { state: s, estimate };
+}
+
+export function updateEstimate(state: State, id: string, input: EstimateInput): State {
+  const s = clone(state);
+  s.estimates = s.estimates || [];
+  const estimate = s.estimates.find((e) => e.id === id);
+  if (!estimate) throw new Error('Estimate not found');
+  if (estimate.status !== 'open') {
+    throw new Error('Only an open estimate can be edited');
+  }
+  const customer = upsertCustomerByPhone(s, input.customerName, input.customerPhone);
+  const items = buildEstimateItems(s, input);
+  const subtotal = round2(items.reduce((a, i) => a + i.amount, 0));
+  const { discount, total } = validateEstimateMoney(subtotal, input.discount);
+  const validityDays = assertPositive(input.validityDays, 'Estimate validity days');
+  Object.assign(estimate, {
+    customerId: customer.id,
+    customerName: customer.name,
+    customerPhone: customer.phone,
+    date: validDateOrToday(input.date, estimate.date),
+    validityDays: Math.max(1, Math.round(validityDays)),
+    items, subtotal, discount,
+    total,
+    editedAt: todayStr(),
+  });
+  return s;
+}
+
+export function cancelEstimate(state: State, id: string): State {
+  const s = clone(state);
+  const estimate = (s.estimates || []).find((e) => e.id === id);
+  if (!estimate) throw new Error('Estimate not found');
+  if (estimate.status !== 'open') throw new Error('Only an open estimate can be cancelled');
+  estimate.status = 'cancelled';
+  return s;
+}
+
+/** Converted estimates are kept forever so the invoice link stays intact. */
+export function deleteEstimate(state: State, id: string): State {
+  const s = clone(state);
+  s.estimates = s.estimates || [];
+  const estimate = s.estimates.find((e) => e.id === id);
+  if (!estimate) throw new Error('Estimate not found');
+  if (estimate.status === 'converted') {
+    throw new Error(
+      `This estimate became invoice ${estimate.convertedBillNo || ''} and cannot be deleted. The invoice stays as the record.`,
+    );
+  }
+  s.estimates = s.estimates.filter((e) => e.id !== id);
+  return s;
+}
+
+export type EstimateDisplayStatus = 'open' | 'converted' | 'expired' | 'cancelled';
+
+export function estimateStatus(estimate: Estimate, today = todayStr()): EstimateDisplayStatus {
+  if (estimate.status !== 'open') return estimate.status;
+  const expiry = new Date(estimate.date + 'T00:00:00');
+  expiry.setDate(expiry.getDate() + estimate.validityDays);
+  return todayStr(expiry) < today ? 'expired' : 'open';
+}
+
+export function estimateAgeDays(estimate: Estimate, today = todayStr()): number {
+  const ms = new Date(today + 'T00:00:00').getTime()
+    - new Date(estimate.date + 'T00:00:00').getTime();
+  return Math.max(0, Math.round(ms / 86400000));
+}
+
+export interface EstimateRateChange {
+  productId: string;
+  productName: string;
+  qty: number;
+  estimateRate: number;
+  currentRate: number;
+  changed: boolean;
+}
+
+/** Per-line estimate rate vs today's selling price, for the convert screen. */
+export function estimateRateChanges(state: State, estimate: Estimate): EstimateRateChange[] {
+  return estimate.items.map((it) => {
+    const product = state.products.find((x) => x.id === it.productId);
+    const currentRate = product ? product.sellingPrice : it.rate;
+    return {
+      productId: it.productId,
+      productName: it.productName,
+      qty: it.qty,
+      estimateRate: it.rate,
+      currentRate,
+      changed: round2(currentRate) !== round2(it.rate),
+    };
+  });
+}
+
+/** Plain-text estimate for WhatsApp / copy. Clearly labelled ESTIMATE. */
+export function estimateShareText(state: State, estimate: Estimate): string {
+  const lines = [
+    `*ESTIMATE — ${state.settings.shopName}*`,
+    ...(estimate.status === 'cancelled' ? ['*CANCELLED ESTIMATE*'] : []),
+    state.settings.phone ? `Phone: ${state.settings.phone}` : '',
+    `Estimate ${estimate.estimateNo} · ${fmtDate(estimate.date)}`,
+    `Customer: ${estimate.customerName} (${estimate.customerPhone})`,
+    '--------------------------',
+    ...estimate.items.map(
+      (i) => `${i.productName} x ${i.qty} @ ${fmtMoney(i.rate)} = ${fmtMoney(i.amount)}`,
+    ),
+    '--------------------------',
+    `Subtotal: ${fmtMoney(estimate.subtotal)}`,
+    ...(estimate.discount > 0 ? [`Discount: -${fmtMoney(estimate.discount)}`] : []),
+    `*Estimated Total: ${fmtMoney(estimate.total)}*`,
+    `Valid for ${estimate.validityDays} days from ${fmtDate(estimate.date)}.`,
+    'This is an estimate, not a bill. Final invoice will be made at purchase.',
+  ];
+  return lines.filter(Boolean).join('\n');
+}
+
+// ---------- edit / delete bills, parties, payments, categories ----------
+
+/** Delete invoice: stock restored, hidden everywhere, number never reused. */
+export function deleteSale(state: State, saleId: string): State {
+  const s = clone(state);
+  const sale = s.sales.find((x) => x.id === saleId);
+  if (!sale || sale.status !== 'active') {
+    throw new Error('Only an active invoice can be deleted');
+  }
+  sale.status = 'deleted';
+  for (const it of sale.items) {
+    const product = s.products.find((x) => x.id === it.productId);
+    if (!product) continue;
+    product.stock = round2(product.stock + it.qty);
+    addMovement(s, product, todayStr(), 'void-sale', it.qty, it.rate,
+      `Invoice deleted ${sale.billNo}`);
+  }
+  return s;
+}
+
+/**
+ * Edit invoice atomically: old stock effect reversed, new applied,
+ * bill number unchanged. Cost snapshot per product is kept from the
+ * original bill where the product was already on it.
+ */
+export function updateSale(state: State, saleId: string, input: SaleInput): State {
+  const s = clone(state);
+  const sale = s.sales.find((x) => x.id === saleId);
+  if (!sale || sale.status !== 'active') {
+    throw new Error('Only an active invoice can be edited');
+  }
+  const phone = normalizePartyPhone(input.customerPhone || '');
+  if (!phone) throw new Error('Enter the customer mobile number (10 digits)');
+  if (input.items.length === 0) throw new Error('Add at least one item');
+
+  // Reverse old stock first, then validate new items against restored stock.
+  const oldCostByProduct = new Map(sale.items.map((i) => [i.productId, i.avgCost]));
+  for (const it of sale.items) {
+    const product = s.products.find((x) => x.id === it.productId);
+    if (product) product.stock = round2(product.stock + it.qty);
+  }
+  const wasOnBill = new Set(sale.items.map((i) => i.productId));
+  const merged = new Map<string, { productId: string; qty: number; rate: number }>();
+  for (const it of input.items) {
+    const product = s.products.find((x) => x.id === it.productId);
+    if (!product) throw new Error('One of the selected products no longer exists');
+    if (product.archived && !wasOnBill.has(product.id)) {
+      throw new Error(`${product.name} is archived and cannot be sold`);
+    }
+    const { qty, rate } = validateItemNumbers(product, it.qty, it.rate);
+    const key = `${it.productId}|${rate}`;
+    const prev = merged.get(key);
+    if (prev) prev.qty = round2(prev.qty + qty);
+    else merged.set(key, { productId: it.productId, qty, rate });
+  }
+  const items: SaleItem[] = [...merged.values()].map((it) => {
+    const product = s.products.find((x) => x.id === it.productId)!;
+    return {
+      productId: product.id, productName: product.name, qty: it.qty,
+      rate: it.rate, amount: round2(it.qty * it.rate),
+      avgCost: oldCostByProduct.get(product.id) ?? product.avgCost,
+    };
+  });
+  const qtyByProduct = new Map<string, number>();
+  for (const it of items) {
+    qtyByProduct.set(it.productId, round2((qtyByProduct.get(it.productId) || 0) + it.qty));
+  }
+  for (const [productId, qty] of qtyByProduct) {
+    const product = s.products.find((x) => x.id === productId)!;
+    if (qty > product.stock) {
+      throw new Error(`Only ${product.stock} ${product.unit} of ${product.name} in stock. Reduce qty.`);
+    }
+  }
+  const subtotal = round2(items.reduce((a, i) => a + i.amount, 0));
+  const { discount, total, paid, paymentMode } = validateBillMoney(
+    subtotal, input.discount, input.paid, input.paymentMode,
+  );
+  const laterPayments = s.payments
+    .filter((x) => x.billId === sale.id)
+    .reduce((a, x) => a + x.amount, 0);
+  if (paid + laterPayments > total) {
+    throw new Error(
+      `Customer has already paid ${fmtMoney(round2(paid + laterPayments))} on this bill. New total cannot be less than that.`,
+    );
+  }
+  const customer = upsertCustomerByPhone(s, input.customerName, phone);
+  const oldQtyByProduct = new Map<string, number>();
+  for (const it of sale.items) {
+    oldQtyByProduct.set(it.productId, round2((oldQtyByProduct.get(it.productId) || 0) + it.qty));
+  }
+  for (const it of items) {
+    const product = s.products.find((x) => x.id === it.productId)!;
+    product.stock = round2(product.stock - it.qty);
+  }
+  const affected = new Set([...oldQtyByProduct.keys(), ...qtyByProduct.keys()]);
+  for (const productId of affected) {
+    const delta = round2((oldQtyByProduct.get(productId) || 0) - (qtyByProduct.get(productId) || 0));
+    if (delta === 0) continue;
+    const product = s.products.find((x) => x.id === productId);
+    if (product) {
+      addMovement(s, product, todayStr(), 'adjustment', delta, null,
+        `Invoice edited ${sale.billNo}`);
+    }
+  }
+  Object.assign(sale, {
+    customerId: customer.id,
+    customerName: customer.name,
+    customerPhone: phone,
+    date: validDateOrToday(input.date, sale.date),
+    items, subtotal, discount, total, paid,
+    paymentMode,
+    editedAt: todayStr(),
+  });
+  return s;
+}
+
+/** Delete purchase: stock removed + avg recomputed; blocked if already sold. */
+export function deletePurchase(state: State, purchaseId: string): State {
+  const s = clone(state);
+  const purchase = s.purchases.find((x) => x.id === purchaseId);
+  if (!purchase || purchase.status !== 'active') {
+    throw new Error('Only an active purchase can be deleted');
+  }
+  const qtyByProduct = new Map<string, number>();
+  for (const it of purchase.items) {
+    qtyByProduct.set(it.productId, round2((qtyByProduct.get(it.productId) || 0) + it.qty));
+  }
+  for (const [productId, qty] of qtyByProduct) {
+    const product = s.products.find((x) => x.id === productId);
+    if (product && product.stock < qty) {
+      throw new Error(
+        `Cannot delete: only ${product.stock} ${product.unit} of ${product.name} left, but this purchase added ${qty}. Some stock is already sold.`,
+      );
+    }
+  }
+  purchase.status = 'deleted';
+  for (const [productId, qty] of qtyByProduct) {
+    const product = s.products.find((x) => x.id === productId);
+    if (!product) continue;
+    product.stock = round2(product.stock - qty);
+    addMovement(s, product, todayStr(), 'void-purchase', -qty, null,
+      `Purchase deleted ${purchase.billNo}`);
+    product.avgCost = recomputeAvg(s, product);
+  }
+  return s;
+}
+
+/** Edit purchase atomically with avg-price recompute for affected products. */
+export function updatePurchase(state: State, purchaseId: string, input: PurchaseInput): State {
+  const s = clone(state);
+  const purchase = s.purchases.find((x) => x.id === purchaseId);
+  if (!purchase || purchase.status !== 'active') {
+    throw new Error('Only an active purchase can be edited');
+  }
+  const phone = normalizePartyPhone(input.supplierPhone || '');
+  if (!phone) throw new Error('Enter the supplier mobile number (10 digits)');
+  if (input.items.length === 0) throw new Error('Add at least one item');
+
+  const wasOnBill = new Set(purchase.items.map((i) => i.productId));
+  const items: PurchaseItem[] = input.items.map((it) => {
+    const product = s.products.find((x) => x.id === it.productId);
+    if (!product) throw new Error('One of the selected products no longer exists');
+    if (product.archived && !wasOnBill.has(product.id)) {
+      throw new Error(`${product.name} is archived and cannot be purchased`);
+    }
+    const { qty, rate } = validateItemNumbers(product, it.qty, it.rate);
+    return {
+      productId: product.id, productName: product.name, qty,
+      rate, amount: round2(qty * rate),
+    };
+  });
+  const subtotal = round2(items.reduce((a, i) => a + i.amount, 0));
+  const { discount, total, paid, paymentMode } = validateBillMoney(
+    subtotal, input.discount, input.paid, input.paymentMode,
+  );
+  const laterPayments = s.payments
+    .filter((x) => x.billId === purchase.id)
+    .reduce((a, x) => a + x.amount, 0);
+  if (paid + laterPayments > total) {
+    throw new Error(
+      `Already paid ${fmtMoney(round2(paid + laterPayments))} on this purchase. New total cannot be less than that.`,
+    );
+  }
+
+  const oldQty = new Map<string, number>();
+  for (const it of purchase.items) {
+    oldQty.set(it.productId, round2((oldQty.get(it.productId) || 0) + it.qty));
+  }
+  const newQty = new Map<string, number>();
+  for (const it of items) {
+    newQty.set(it.productId, round2((newQty.get(it.productId) || 0) + it.qty));
+  }
+  const affected = new Set([...oldQty.keys(), ...newQty.keys()]);
+  for (const productId of affected) {
+    const product = s.products.find((x) => x.id === productId);
+    if (!product) continue;
+    const finalStock = round2(product.stock - (oldQty.get(productId) || 0) + (newQty.get(productId) || 0));
+    if (finalStock < 0) {
+      throw new Error(
+        `Cannot save: ${product.name} stock would go below 0. Some purchased stock is already sold.`,
+      );
+    }
+  }
+
+  let supplier = s.suppliers.find((x) => normalizePartyPhone(x.phone) === phone);
+  if (!supplier) {
+    supplier = {
+      id: uid('sup'),
+      name: input.supplierName.trim() || phone,
+      phone, address: '',
+    };
+    s.suppliers.push(supplier);
+  } else if (input.supplierName.trim() && supplier.name === supplier.phone) {
+    supplier.name = input.supplierName.trim();
+  }
+
+  Object.assign(purchase, {
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    date: validDateOrToday(input.date, purchase.date),
+    billNo: String(input.billNo || '').trim() || purchase.billNo,
+    items, subtotal, discount, total, paid,
+    paymentMode,
+    editedAt: todayStr(),
+  });
+
+  for (const productId of affected) {
+    const product = s.products.find((x) => x.id === productId);
+    if (!product) continue;
+    const delta = round2((newQty.get(productId) || 0) - (oldQty.get(productId) || 0));
+    product.stock = round2(product.stock + delta);
+    if (delta !== 0) {
+      addMovement(s, product, todayStr(), 'adjustment', delta, null,
+        `Purchase edited ${purchase.billNo}`);
+    }
+    product.avgCost = recomputeAvg(s, product);
+  }
+  return s;
+}
+
+export function updateParty(
+  state: State,
+  type: 'supplier' | 'customer',
+  id: string,
+  input: Partial<Omit<Party, 'id'>>,
+): State {
+  const s = clone(state);
+  const list = type === 'supplier' ? s.suppliers : s.customers;
+  const party = list.find((x) => x.id === id);
+  if (!party) throw new Error('Party not found');
+  const phone = normalizePartyPhone(input.phone || '');
+  if (!phone) throw new Error(`Enter the ${type} mobile number (10 digits)`);
+  if (list.some((x) => x.id !== id && normalizePartyPhone(x.phone) === phone)) {
+    throw new Error(`Another ${type} already has this mobile number`);
+  }
+  party.name = String(input.name ?? party.name ?? '').trim() || phone;
+  party.phone = phone;
+  party.address = String(input.address ?? party.address ?? '');
+  // Keep bill snapshots in sync with the corrected identity.
+  if (type === 'customer') {
+    for (const sale of s.sales) {
+      if (sale.customerId === id) {
+        sale.customerName = party.name;
+        sale.customerPhone = phone;
+      }
+    }
+    for (const est of s.estimates || []) {
+      if (est.customerId === id) {
+        est.customerName = party.name;
+        est.customerPhone = phone;
+      }
+    }
+  } else {
+    for (const pur of s.purchases) {
+      if (pur.supplierId === id) pur.supplierName = party.name;
+    }
+  }
+  for (const pay of s.payments) {
+    if (pay.partyType === type && pay.partyId === id) pay.partyName = party.name;
+  }
+  return s;
+}
+
+export function deleteParty(state: State, type: 'supplier' | 'customer', id: string): State {
+  const s = clone(state);
+  const list = type === 'supplier' ? s.suppliers : s.customers;
+  if (!list.some((x) => x.id === id)) throw new Error('Party not found');
+  const bills = type === 'supplier'
+    ? s.purchases.filter((x) => x.supplierId === id && x.status === 'active')
+    : s.sales.filter((x) => x.customerId === id && x.status === 'active');
+  const estimates = type === 'customer'
+    ? (s.estimates || []).filter((e) => e.customerId === id)
+    : [];
+  if (bills.length > 0 || estimates.length > 0) {
+    throw new Error(
+      `Cannot delete: this ${type} has ${bills.length} active bill${bills.length === 1 ? '' : 's'}` +
+      `${estimates.length ? ` and ${estimates.length} estimate${estimates.length === 1 ? '' : 's'}` : ''}` +
+      ' in history. Keep the record so dues and history stay correct.',
+    );
+  }
+  // Payments attached only to deleted/void bills stay as historical
+  // collection records; they no longer trap the party forever.
+  if (type === 'supplier') s.suppliers = s.suppliers.filter((x) => x.id !== id);
+  else s.customers = s.customers.filter((x) => x.id !== id);
+  return s;
+}
+
+export function renameCategory(state: State, oldName: string, newName: string): State {
+  const s = clone(state);
+  const clean = newName.trim();
+  if (!clean) throw new Error('Category name is required');
+  if (allCategories(s).some(
+    (c) => c.toLowerCase() === clean.toLowerCase() && c.toLowerCase() !== oldName.toLowerCase(),
+  )) {
+    throw new Error('A category with this name already exists');
+  }
+  for (const product of s.products) {
+    if (product.category.toLowerCase() === oldName.toLowerCase()) {
+      product.category = clean;
+    }
+  }
+  s.categories = allCategories(s).map(
+    (c) => (c.toLowerCase() === oldName.toLowerCase() ? clean : c),
+  );
+  if (!s.categories.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+    s.categories.push(clean);
+  }
+  return s;
+}
+
+export function deleteCategory(state: State, name: string): State {
+  const s = clone(state);
+  const usedBy = s.products.filter(
+    (x) => x.category.toLowerCase() === name.toLowerCase(),
+  ).length;
+  if (usedBy > 0) {
+    throw new Error(
+      `Cannot delete: ${usedBy} product${usedBy === 1 ? '' : 's'} use this category. Move them to another category first.`,
+    );
+  }
+  s.categories = allCategories(s).filter(
+    (c) => c.toLowerCase() !== name.toLowerCase(),
+  );
+  return s;
+}
+
+export function updatePayment(
+  state: State,
+  paymentId: string,
+  patch: Partial<{ amount: number; date: string; mode: string }>,
+): State {
+  const s = clone(state);
+  const payment = s.payments.find((x) => x.id === paymentId);
+  if (!payment) throw new Error('Payment not found');
+  const amount = assertPositive(patch.amount ?? payment.amount, 'Payment amount');
+  const mode = String(patch.mode ?? payment.mode ?? '').trim();
+  if (!PAYMENT_MODES.includes(mode) || mode === 'Credit') {
+    throw new Error('Choose how the payment was received/paid (Cash, UPI, Card or Bank Transfer)');
+  }
+  const bill = payment.partyType === 'supplier'
+    ? s.purchases.find((x) => x.id === payment.billId)
+    : s.sales.find((x) => x.id === payment.billId);
+  if (!bill || bill.status !== 'active') {
+    throw new Error('This payment belongs to a deleted/void bill and cannot be edited. Delete the payment instead if it was entered by mistake.');
+  }
+  const otherPayments = s.payments
+    .filter((x) => x.billId === bill.id && x.id !== paymentId)
+    .reduce((a, x) => a + x.amount, 0);
+  const maxAllowed = round2(bill.total - bill.paid - otherPayments);
+  if (amount > maxAllowed) {
+    throw new Error(`Amount is more than the due on this bill (${fmtMoney(maxAllowed)})`);
+  }
+  payment.amount = amount;
+  payment.date = validDateOrToday(patch.date, payment.date);
+  payment.mode = mode;
+  return s;
+}
+
+export function deletePayment(state: State, paymentId: string): State {
+  const s = clone(state);
+  if (!s.payments.some((x) => x.id === paymentId)) {
+    throw new Error('Payment not found');
+  }
+  s.payments = s.payments.filter((x) => x.id !== paymentId);
+  return s;
+}
+
+export function renameUser(state: State, userId: string, name: string): State {
+  const s = clone(state);
+  const user = s.users.find((x) => x.id === userId);
+  if (!user) throw new Error('User not found');
+  if (!name.trim()) throw new Error('Name is required');
+  user.name = name.trim();
+  return s;
+}
+
+// ---------- product code search + CSV import ----------
+
+/**
+ * Search products the way the counter works: they know plain numeric
+ * codes by heart, so an exact code match ranks first, then codes
+ * starting with the query, then partial code, then name/brand.
+ */
+export function searchProducts(products: Product[], query: string, limit = 8): Product[] {
+  const q = query.trim().toLowerCase();
+  const active = products.filter((x) => !x.archived);
+  if (!q) return active.slice(0, limit);
+  const score = (x: Product): number => {
+    const code = x.code.trim().toLowerCase();
+    if (code && code === q) return 0;
+    if (code && code.startsWith(q)) return 1;
+    if (code && code.includes(q)) return 2;
+    if (x.name.toLowerCase().startsWith(q)) return 3;
+    if (x.name.toLowerCase().includes(q)) return 4;
+    if (x.brand.toLowerCase().includes(q)) return 5;
+    if (x.category.toLowerCase().includes(q)) return 6;
+    return 99;
+  };
+  return active
+    .map((x) => ({ x, s: score(x) }))
+    .filter((r) => r.s < 99)
+    .sort((a, b) => a.s - b.s || a.x.code.localeCompare(b.x.code, undefined, { numeric: true }) || a.x.name.localeCompare(b.x.name))
+    .slice(0, limit)
+    .map((r) => r.x);
+}
+
+export interface ImportRow {
+  rowNumber: number;
+  name: string;
+  code: string;
+  category: string;
+  brand: string;
+  unit: string;
+  sellingPrice: number;
+  openingStock: number;
+  openingCost: number;
+  lowStockQty: number;
+  error?: string;
+}
+
+export const IMPORT_TEMPLATE =
+  'name,code,category,brand,unit,selling price,opening stock,opening cost,low stock alert\n' +
+  'Cement 50kg Bag,101,Cement & Sand,UltraTech,bag,420,100,350,30\n' +
+  'PVC Pipe 1 inch,104,Plumbing,Supreme,pcs,340,60,255,20\n';
+
+/** Proper CSV rows: quoted commas, doubled quotes, CRLF and quoted newlines. */
+function parseCsvRows(text: string): { cells: string[]; rowNumber: number }[] {
+  const rows: { cells: string[]; rowNumber: number }[] = [];
+  let cells: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  let line = 1;
+  let rowStart = 1;
+  const src = text.replace(/^\uFEFF/, '');
+  const finishRow = () => {
+    cells.push(cur.trim());
+    cur = '';
+    if (cells.some((c) => c.trim())) rows.push({ cells, rowNumber: rowStart });
+    cells = [];
+  };
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"' && src[i + 1] === '"') { cur += '"'; i++; }
+      else if (ch === '"') inQuotes = false;
+      else {
+        cur += ch;
+        if (ch === '\n') line++;
+      }
+    } else if (ch === '"' && cur.trim() === '') {
+      inQuotes = true;
+      cur = '';
+    } else if (ch === ',') {
+      cells.push(cur.trim());
+      cur = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && src[i + 1] === '\n') i++;
+      finishRow();
+      line++;
+      rowStart = line;
+    } else cur += ch;
+  }
+  if (cur || cells.length) finishRow();
+  return rows;
+}
+
+const HEADER_ALIASES: Record<string, string> = {
+  name: 'name', 'product name': 'name', product: 'name',
+  code: 'code', 'product code': 'code', sku: 'code', 'item code': 'code',
+  category: 'category', brand: 'brand', unit: 'unit',
+  'selling price': 'sellingPrice', 'sale price': 'sellingPrice', price: 'sellingPrice', mrp: 'sellingPrice',
+  'opening stock': 'openingStock', stock: 'openingStock', qty: 'openingStock', quantity: 'openingStock',
+  'opening cost': 'openingCost', 'cost price': 'openingCost', 'purchase price': 'openingCost', cost: 'openingCost',
+  'low stock alert': 'lowStockQty', 'low stock': 'lowStockQty', 'alert qty': 'lowStockQty',
+};
+
+const UNIT_ALIASES: Record<string, string> = {
+  nos: 'pcs', no: 'pcs', pcs: 'pcs', pc: 'pcs', pieces: 'pcs', piece: 'pcs',
+  kg: 'kg', kgs: 'kg', kilogram: 'kg', kilograms: 'kg',
+  bag: 'bag', bags: 'bag', box: 'box', boxes: 'box',
+  litre: 'litre', litres: 'litre', liter: 'litre', liters: 'litre', ltr: 'litre',
+  metre: 'metre', metres: 'metre', meter: 'metre', meters: 'metre', mtr: 'metre',
+  set: 'set', sets: 'set', pair: 'pair', pairs: 'pair',
+};
+
+/** Parse product CSV. Bad rows come back with `error` set, never thrown away silently. */
+export function parseProductCsv(text: string): ImportRow[] {
+  const parsedRows = parseCsvRows(text || '');
+  if (parsedRows.length === 0) return [];
+  const headers = parsedRows[0].cells.map(
+    (h) => HEADER_ALIASES[h.toLowerCase().trim()] || '',
+  );
+  const hasHeader = headers.includes('name');
+  const dataRows = hasHeader ? parsedRows.slice(1) : parsedRows;
+  const col = (cells: string[], key: string, fallbackIdx: number) => {
+    const idx = hasHeader ? headers.indexOf(key) : fallbackIdx;
+    return idx >= 0 ? (cells[idx] || '') : '';
+  };
+  const toNum = (v: string) => {
+    const clean = String(v).trim().replace(/^₹\s*/, '').replace(/,/g, '');
+    if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(clean)) return NaN;
+    const n = Number(clean);
+    return Number.isFinite(n) ? n : NaN;
+  };
+  const seenCodes = new Map<string, number>();
+  return dataRows.map(({ cells, rowNumber }) => {
+    const rawUnit = col(cells, 'unit', 4).trim();
+    const row: ImportRow = {
+      rowNumber,
+      name: col(cells, 'name', 0).trim(),
+      code: col(cells, 'code', 1).trim(),
+      category: col(cells, 'category', 2).trim() || 'General',
+      brand: col(cells, 'brand', 3).trim(),
+      unit: UNIT_ALIASES[rawUnit.toLowerCase()] || rawUnit || 'pcs',
+      sellingPrice: toNum(col(cells, 'sellingPrice', 5)),
+      openingStock: toNum(col(cells, 'openingStock', 6) || '0'),
+      openingCost: toNum(col(cells, 'openingCost', 7) || '0'),
+      lowStockQty: toNum(col(cells, 'lowStockQty', 8) || '10'),
+    };
+    const extraCells = hasHeader
+      ? cells.slice(headers.length).some((c) => c.trim())
+      : cells.length > 9 && cells.slice(9).some((c) => c.trim());
+    if (hasHeader && !headers.includes('sellingPrice')) {
+      row.error = 'Selling price column is missing from the file header';
+    } else if (extraCells) {
+      row.error = 'Extra columns in this row — check commas/quotes in the sheet';
+    } else if (!row.name) row.error = 'Product name is missing';
+    else if (!(row.sellingPrice > 0)) row.error = 'Selling price must be more than 0';
+    else if ([row.openingStock, row.openingCost, row.lowStockQty].some((n) => !(n >= 0))) {
+      row.error = 'Stock / cost / alert qty cannot be negative or blank text';
+    }
+    const codeKey = row.code.toLowerCase();
+    if (!row.error && codeKey) {
+      const firstRow = seenCodes.get(codeKey);
+      if (firstRow) {
+        row.error = `Code ${row.code} appears twice in this file (first on row ${firstRow})`;
+      } else {
+        seenCodes.set(codeKey, rowNumber);
+      }
+    }
+    return row;
+  });
+}
+
+export interface ImportSummary {
+  added: number;
+  updated: number;
+  skipped: number;
+  errors: { rowNumber: number; name: string; error: string }[];
+}
+
+/**
+ * Import products (demo/local logic; backend uses the import_products RPC
+ * with the same rules). Duplicate = same code (case-insensitive).
+ * mode 'skip': existing codes are skipped. mode 'update': product details
+ * are overwritten and current stock is set to the sheet quantity through
+ * an adjustment movement, preserving the original opening-stock baseline
+ * so stock = opening + purchases - sales +/- adjustments always holds.
+ */
+export function importProducts(
+  state: State,
+  rows: ImportRow[],
+  mode: 'skip' | 'update',
+): { state: State; summary: ImportSummary } {
+  let s = clone(state);
+  const summary: ImportSummary = { added: 0, updated: 0, skipped: 0, errors: [] };
+  const seenCodes = new Set<string>();
+  for (const row of rows) {
+    try {
+      if (row.error) {
+        summary.errors.push({ rowNumber: row.rowNumber, name: row.name, error: row.error });
+        continue;
+      }
+      // Re-validate even if rows came from somewhere other than the parser.
+      assertPositive(row.sellingPrice, 'Selling price');
+      assertNonNegative(row.openingStock, 'Opening stock');
+      assertNonNegative(row.openingCost, 'Opening cost');
+      assertNonNegative(row.lowStockQty, 'Low stock alert qty');
+      if (!String(row.name || '').trim()) throw new Error('Product name is missing');
+
+      const codeKey = String(row.code || '').trim().toLowerCase();
+      if (codeKey && seenCodes.has(codeKey)) {
+        summary.errors.push({
+          rowNumber: row.rowNumber, name: row.name,
+          error: `Code ${row.code} appears twice in this file`,
+        });
+        continue;
+      }
+      if (codeKey) seenCodes.add(codeKey);
+      const existing = codeKey
+        ? s.products.find((x) => x.code.trim().toLowerCase() === codeKey)
+        : undefined;
+      if (existing && mode === 'skip') {
+        summary.skipped++;
+        continue;
+      }
+      if (existing && mode === 'update') {
+        const delta = round2(row.openingStock - existing.stock);
+        s = updateProduct(s, existing.id, {
+          name: row.name, category: row.category, brand: row.brand, unit: row.unit,
+          sellingPrice: row.sellingPrice, lowStockQty: row.lowStockQty,
+          avgCost: row.openingCost > 0 ? row.openingCost : existing.avgCost,
+          stock: row.openingStock, archived: false,
+        }, { allowStockFields: true });
+        if (delta !== 0) {
+          const prod = s.products.find((x) => x.id === existing.id)!;
+          addMovement(s, prod, todayStr(), 'adjustment', delta, row.openingCost || null,
+            'CSV import', 'Stock set from import sheet');
+        }
+        summary.updated++;
+        continue;
+      }
+      s = addProduct(s, {
+        name: row.name, code: row.code, category: row.category, brand: row.brand,
+        unit: row.unit, sellingPrice: row.sellingPrice,
+        openingStock: row.openingStock, openingCost: row.openingCost,
+        lowStockQty: row.lowStockQty,
+      });
+      summary.added++;
+    } catch (e) {
+      summary.errors.push({
+        rowNumber: row.rowNumber,
+        name: row.name,
+        error: e instanceof Error ? e.message : 'Could not import this row',
+      });
+    }
+  }
+  return { state: s, summary };
+}
+
 // ---------- persistence ----------
 
 const STATE_KEY = 'hardware-store-system-v1';
 const SESSION_KEY = 'hardware-store-session-v1';
+const CORRUPT_STATE_KEY = 'hardware-store-system-corrupt-backup-v1';
+let lastLoadIssue = '';
+
+export function consumeLoadIssue(): string {
+  const issue = lastLoadIssue;
+  lastLoadIssue = '';
+  return issue;
+}
 
 export function loadState(): State {
   try {
     const raw = localStorage.getItem(STATE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as State;
-      if (parsed && parsed.version === 1 && Array.isArray(parsed.products)) return normalizeState(parsed);
+      if (parsed && parsed.version === 1 && Array.isArray(parsed.products)) {
+        return normalizeState(parsed);
+      }
+      throw new Error('Saved data shape is invalid');
     }
-  } catch { /* fall through to seed */ }
+  } catch {
+    // Never silently destroy the only copy: preserve the unreadable data
+    // under a separate key before starting from the demo seed.
+    try {
+      const raw = localStorage.getItem(STATE_KEY);
+      if (raw) localStorage.setItem(CORRUPT_STATE_KEY, raw);
+    } catch { /* ignore */ }
+    lastLoadIssue = 'Saved data on this device could not be read, so demo data was loaded. The unreadable copy was preserved on this device; restore from a backup if needed.';
+  }
   const seeded = seedState();
   saveState(seeded);
   return seeded;
 }
 
-export function saveState(state: State) {
+export function saveState(state: State): boolean {
   try {
     localStorage.setItem(STATE_KEY, JSON.stringify(state));
-  } catch { /* storage full/unavailable: app still works in-memory */ }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function loadSession(): string | null {
