@@ -42,8 +42,9 @@ Owner changes either password and switches employee login on/off in
 
 Product categories are RTC's exact 14, in this order: Asian paints,
 Birla opus, F cpvc, F upvc, K cpvc, K upvc, KING, ASTRAL, PIDILITE, LOCK,
-DEEP PAINTS, AQ, BIRLA, BRUSH. “+ Add new category” still works and new
-categories appear after these.
+DEEP PAINTS, AQ, BIRLA, BRUSH. New categories are added by the owner in
+**Products → Manage Categories** (Add category at the top of that dialog)
+and appear after these; Add/Edit Product only picks an existing category.
 
 ## Run locally
 
@@ -105,10 +106,12 @@ the service-role/secret key). Without them the app shows the setup screen.
   Purchase, 7-day sales chart, recent orders, quick actions and setup
   checklist. **Day Closing is in Reports only**, not on the dashboard.
 - **Products / Stock** — search by name or plain numeric code (exact code
-  first), category + low-stock filters. Add/edit product with a category
-  dropdown plus **“+ Add new category”** inline; owner can rename/delete
-  categories in **Manage Categories** (each row shows its product count;
-  deleting a category products use asks where to move them first).
+  first), category + low-stock filters. Add/edit product picks a category
+  from the dropdown of existing categories only — there is no add-category
+  option on that page. The owner adds, renames and deletes categories in
+  **Manage Categories** (Add category at the top of the dialog; each row
+  shows its product count; deleting a category products use asks where
+  to move them first).
   **Low stock is one shop-wide rule** — Settings → **Low stock alert qty**
   (default 10): every product warns when stock is at that qty or below.
   Add/Edit Product has no per-product alert field. Product page shows purchase
@@ -118,7 +121,8 @@ the service-role/secret key). Without them the app shows the setup screen.
   download the template, upload name/code/category/brand/unit/selling
   price/opening stock/opening cost, preview row errors and
   duplicates, choose **Skip existing** or **Update existing**, then import
-  with a result summary. This is how the numbered catalogue gets in.
+  with a result summary. This is how the numbered catalogue gets in. Owner import may create
+  categories named in the sheet; that is the only bulk path that does.
 - **Purchases** — supplier identified by **mobile number (required)**; name
   optional. An existing number auto-fills the name and shows dues; a new
   number creates the supplier on save. Saving increases stock and updates
@@ -177,7 +181,8 @@ the service-role/secret key). Without them the app shows the setup screen.
 ### Owner vs Employee
 
 Employees can make orders, estimates and purchases, add/view expenses,
-create categories while adding products, and see stock quantities and
+pick an existing category while adding products (only the owner can add
+categories, in Manage Categories), and see stock quantities and
 selling prices and purchase rates. Employees cannot see average cost price, stock value,
 profit, reports, users or settings, and cannot delete anything or edit
 bills/parties/categories/payments. This is enforced by the database as

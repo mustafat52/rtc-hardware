@@ -506,20 +506,37 @@ begin
 end;
 $$;
 
--- Keep products.category represented in categories even on direct edits.
+-- Categories are created only by the owner in Manage Categories
+-- (create_category RPC), the owner's CSV catalogue import, or backup
+-- restore. A product insert/edit must name an EXISTING category:
+-- an unknown name is rejected here, never auto-created, so the
+-- employee side cannot invent categories through Add/Edit Product
+-- or a direct table update. Blank falls back to the first category.
 create or replace function public.ensure_product_category()
 returns trigger
 language plpgsql security definer set search_path = ''
 as $$
+declare
+  v_category text;
 begin
-  new.category := coalesce(nullif(trim(new.category), ''), 'Asian paints');
   new.code := trim(coalesce(new.code, ''));
   new.name := trim(new.name);
   new.brand := trim(coalesce(new.brand, ''));
   new.unit := coalesce(nullif(trim(new.unit), ''), 'pcs');
-  insert into public.categories (name, created_by)
-  values (new.category, new.created_by)
-  on conflict do nothing;
+  if trim(coalesce(new.category, '')) = '' then
+    select name into v_category from public.categories
+    order by sort_order, name limit 1;
+    if v_category is null then
+      raise exception 'No categories yet. Ask the owner to add a category in Manage Categories.';
+    end if;
+  else
+    select name into v_category from public.categories
+    where lower(name) = lower(trim(new.category)) limit 1;
+    if v_category is null then
+      raise exception 'Category "%" does not exist. Choose one from the list, or ask the owner to add it in Manage Categories.', trim(new.category);
+    end if;
+  end if;
+  new.category := v_category;
   return new;
 end;
 $$;
@@ -604,8 +621,9 @@ create policy sale_item_costs_owner on public.sale_item_costs
 create policy movement_rates_owner on public.movement_rates
   for select to authenticated using (public.is_owner());
 
--- categories: active users read; creation via create_category RPC
--- (whoever can add a product can add a category; no duplicates).
+-- categories: active users read; creation only via the owner-only
+-- create_category RPC (Manage Categories), owner CSV import, or
+-- owner backup restore. No direct insert grant.
 create policy categories_select on public.categories
   for select to authenticated using (public.is_active_user());
 
@@ -737,6 +755,7 @@ as $$
 declare
   v_me public.profiles;
   v_id uuid;
+  v_category text;
   v_cost numeric := coalesce(p_opening_cost, 0);
   v_movement uuid;
   v_payload jsonb := jsonb_build_object(
@@ -768,14 +787,26 @@ begin
   -- Employees never set cost data, even if the client sends it.
   if v_me.role <> 'owner' then v_cost := 0; end if;
 
-  insert into public.categories (name, created_by)
-  values (coalesce(nullif(trim(p_category), ''), 'Asian paints'), v_me.id)
-  on conflict do nothing;
+  -- Existing categories only (see ensure_product_category trigger):
+  -- Add Product picks from the list; it never creates a category.
+  if trim(coalesce(p_category, '')) = '' then
+    select name into v_category from public.categories
+    order by sort_order, name limit 1;
+    if v_category is null then
+      raise exception 'No categories yet. Ask the owner to add a category in Manage Categories.';
+    end if;
+  else
+    select name into v_category from public.categories
+    where lower(name) = lower(trim(p_category)) limit 1;
+    if v_category is null then
+      raise exception 'Category "%" does not exist. Choose one from the list, or ask the owner to add it in Manage Categories.', trim(p_category);
+    end if;
+  end if;
 
   insert into public.products
     (name, code, category, brand, unit, selling_price, stock, low_stock_qty, created_by)
   values
-    (trim(p_name), coalesce(trim(p_code), ''), coalesce(nullif(trim(p_category), ''), 'Asian paints'),
+    (trim(p_name), coalesce(trim(p_code), ''), v_category,
      coalesce(trim(p_brand), ''), coalesce(nullif(trim(p_unit), ''), 'pcs'),
      coalesce(p_selling_price, 0), coalesce(p_opening_stock, 0),
      (select default_low_stock from public.shop_settings where id = 1), v_me.id)
@@ -808,11 +839,14 @@ declare
   v_name text := trim(coalesce(p_name, ''));
   v_existing text;
 begin
-  v_me := public.require_active();
-  if v_name = '' then raise exception 'Category name is required'; end if;
+  -- Owner only: categories are added in Manage Categories.
+  v_me := public.require_owner();
+  if v_name = '' then raise exception 'Enter a category name'; end if;
   select name into v_existing from public.categories
   where lower(name) = lower(v_name) limit 1;
-  if v_existing is not null then return v_existing; end if;
+  if v_existing is not null then
+    raise exception 'A category with this name already exists';
+  end if;
   insert into public.categories (name, sort_order, created_by) values (v_name, (select coalesce(max(sort_order), 0) + 1 from public.categories), v_me.id)
   on conflict do nothing;
   select name into v_existing from public.categories

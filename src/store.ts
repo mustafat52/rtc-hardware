@@ -488,6 +488,37 @@ export function addCategory(state: State, name: string): State {
   return s;
 }
 
+/** Plain error for the Manage Categories add box, or '' when the name is OK. */
+export function categoryNameError(state: State, name: string): string {
+  const clean = name.trim();
+  if (!clean) return 'Enter a category name';
+  if (allCategories(state).some((c) => c.toLowerCase() === clean.toLowerCase())) {
+    return 'A category with this name already exists';
+  }
+  return '';
+}
+
+/**
+ * Categories are created only in Manage Categories (owner) or by the
+ * owner's CSV catalogue import. Adding/editing a product must pick an
+ * existing category — an unknown name is rejected, never auto-created,
+ * so the employee side cannot invent categories. Returns the existing
+ * category's exact spelling.
+ */
+export function requireExistingCategory(state: State, name: string): string {
+  const clean = String(name || '').trim();
+  const categories = allCategories(state);
+  if (!clean) {
+    if (categories.length) return categories[0];
+    throw new Error('No categories yet. Ask the owner to add a category in Manage Categories.');
+  }
+  const existing = categories.find((c) => c.toLowerCase() === clean.toLowerCase());
+  if (!existing) {
+    throw new Error(`Category “${clean}” does not exist. Choose one from the list, or ask the owner to add it in Manage Categories.`);
+  }
+  return existing;
+}
+
 export function addProduct(state: State, input: ProductInput): State {
   const name = String(input.name || '').trim();
   if (!name) throw new Error('Product name is required');
@@ -496,15 +527,15 @@ export function addProduct(state: State, input: ProductInput): State {
   const clean: ProductInput = {
     name,
     code,
-    category: String(input.category || '').trim() || 'Asian paints',
+    category: requireExistingCategory(state, input.category),
     brand: String(input.brand || '').trim(),
     unit: String(input.unit || '').trim() || 'pcs',
     sellingPrice: assertPositive(input.sellingPrice, 'Selling price'),
     openingStock: assertNonNegative(input.openingStock, 'Opening stock'),
     openingCost: assertNonNegative(input.openingCost, 'Opening cost'),
   };
-  let s = clone(state);
-  s = addCategory(s, clean.category);
+  const s = clone(state);
+  s.categories = allCategories(s);
   const product: Product = {
     id: uid('prod'),
     ...clean,
@@ -544,7 +575,7 @@ export function updateProduct(
     clean.code = String(clean.code || '').trim();
     assertUniqueProductCode(state, clean.code, id);
   }
-  if (clean.category !== undefined) clean.category = String(clean.category || '').trim() || 'Asian paints';
+  if (clean.category !== undefined) clean.category = requireExistingCategory(state, clean.category);
   if (clean.brand !== undefined) clean.brand = String(clean.brand || '').trim();
   if (clean.unit !== undefined) clean.unit = String(clean.unit || '').trim() || 'pcs';
   if (clean.sellingPrice !== undefined) {
@@ -563,8 +594,8 @@ export function updateProduct(
     }
     if (clean.avgCost !== undefined) clean.avgCost = assertNonNegative(clean.avgCost, 'Average cost');
   }
-  let s = clone(state);
-  if (clean.category) s = addCategory(s, clean.category);
+  const s = clone(state);
+  s.categories = allCategories(s);
   const p = s.products.find((x) => x.id === id)!;
   Object.assign(p, clean);
   return s;
@@ -2549,6 +2580,10 @@ export function importProducts(
         continue;
       }
       if (codeKey) seenCodes.add(codeKey);
+      // Owner CSV catalogue import is the one bulk path that may create
+      // categories named in the sheet (Add Product cannot). The import
+      // screen and the import_products RPC are owner-only.
+      s = addCategory(s, String(row.category || '').trim() || 'Asian paints');
       const existing = codeKey
         ? s.products.find((x) => x.code.trim().toLowerCase() === codeKey)
         : undefined;

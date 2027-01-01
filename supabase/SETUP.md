@@ -54,6 +54,12 @@ DEEP PAINTS, AQ, BIRLA, BRUSH); fresh 0001 already contains them.
 > renumbered, and printed/WhatsApp bills show just **RTC Hardware**
 > with **ESTIMATE** below it for both orders and estimates. Fresh
 > 0001 already contains this — skip 0005.
+> If 0001 was run before the add-category update, also run
+> `supabase/migrations/0006_add_category_manage_categories.sql` once
+> (after 0003, 0004 and 0005): adding a category moves into
+> **Manage Categories** (owner only) and Add/Edit Product can no
+> longer create a category — the employee login cannot create
+> categories at all. Fresh 0001 already contains this — skip 0006.
 
 This creates every table with Row Level Security, owner-only cost tables,
 and the server functions that calculate stock, average price, dues and
@@ -159,7 +165,9 @@ provides `SUPABASE_URL`, `SUPABASE_ANON_KEY` and
 2. The shop starts empty. Go to **Settings** and fill shop name
    (RTC Hardware), phone, address and print size. Check **Products →
    Add Product**: category dropdown must show RTC's 14 categories in
-   order, starting Asian paints, Birla opus, F cpvc…
+   order, starting Asian paints, Birla opus, F cpvc… with no
+   add-category option there. **Manage Categories** has the
+   **Add category** box at the top (owner only).
 3. Passwords later: **Users** → Change Owner Password / Change Employee Password (keep them different).
 4. Import the product catalogue from **Products → Import Products (CSV)**
    (download the template first; plain numeric product codes are fine),

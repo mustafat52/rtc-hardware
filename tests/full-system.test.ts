@@ -23,7 +23,7 @@ function mulberry32(seed: number) {
   };
 }
 function base(): State {
-  let s = emptyState();
+  let s = addCategory(addCategory(emptyState(), 'General'), 'Tools');
   for (let i = 1; i <= 8; i++) {
     s = addProduct(s, {
       name: `Product ${i}`, code: String(100 + i), category: i % 2 ? 'General' : 'Tools',
@@ -214,6 +214,7 @@ describe('random shop simulation', () => {
             if (p.stock + delta >= 0) s = adjustStock(s, p.id, delta, 'count');
           } else if (op === 12) {
             const code = String(9000 + seed % 1000) + String(seq);
+            s = addCategory(s, 'Extra');
             s = addProduct(s, {
               name: `Extra ${seed}-${seq}`, code, category: 'Extra', brand: '',
               unit: 'pcs', sellingPrice: 99, openingStock: 5, openingCost: 50,

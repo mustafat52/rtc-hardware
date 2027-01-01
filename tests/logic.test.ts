@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   allCategories,
+  addCategory,
   addExpense,
   addProduct,
   addPurchase,
@@ -19,7 +20,7 @@ import {
 } from '../src/store';
 
 function baseWithProduct(): { s: State; pid: string } {
-  let s = emptyState();
+  let s = addCategory(emptyState(), 'Cement');
   s = addProduct(s, {
     name: 'Cement 50kg Bag', code: 'CEM-50', category: 'Cement', brand: 'UltraTech',
     unit: 'bag', sellingPrice: 420, openingStock: 10, openingCost: 300,
@@ -380,7 +381,6 @@ describe('simple mobile home', () => {
 });
 
 import {
-  addCategory,
   addEstimate,
   cancelEstimate,
   deleteCategory,

@@ -18,6 +18,8 @@ import {
   deleteParty,
   deletePayment,
   deleteCategory,
+  addCategory,
+  categoryNameError,
   deletePurchase,
   deleteSale,
   estimateAgeDays,
@@ -40,7 +42,6 @@ import {
   lowStockProducts,
   lowStockThreshold,
   allCategories,
-  RTC_CATEGORIES,
   findPartyByPhone,
   normalizePartyPhone,
   parseProductCsv,
@@ -1898,10 +1899,12 @@ function ProductFormModal({
   onClose: () => void;
 }) {
   const { state, isOwner, setState, toast, backend, refresh } = ctx;
+  // Categories are created only in Manage Categories (owner). This form
+  // can only pick an existing one.
+  const categories = allCategories(state);
   const [name, setName] = useState(product?.name || '');
   const [code, setCode] = useState(product?.code || '');
-  const [category, setCategory] = useState(product?.category || 'Asian paints');
-  const [newCategory, setNewCategory] = useState('');
+  const [category, setCategory] = useState(product?.category || categories[0] || '');
   const [brand, setBrand] = useState(product?.brand || '');
   const [unit, setUnit] = useState(product?.unit || 'pcs');
   const [sellingPrice, setSellingPrice] = useState(product ? String(product.sellingPrice) : '');
@@ -1910,18 +1913,16 @@ function ProductFormModal({
   const [error, setError] = useState('');
   const save = useSave();
   const requestId = useRef(newRequestId());
-  const categories = (() => {
-    const cats = allCategories(state);
-    const current = product?.category?.trim();
-    if (current && !cats.some((c) => c.toLowerCase() === current.toLowerCase())) return [...cats, current];
-    return cats.length ? cats : [...RTC_CATEGORIES];
-  })();
-  const effectiveCategory = category === '__new' ? newCategory.trim() : category;
+  const effectiveCategory = category;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return setError('Product name is required');
-    if (!effectiveCategory) return setError('Enter the new category name');
+    if (!effectiveCategory) {
+      return setError(isOwner
+        ? 'No categories yet. Add one in Manage Categories first.'
+        : 'No categories yet. Ask the owner to add a category in Manage Categories.');
+    }
     if (!isValidNumberText(sellingPrice) || !(num(sellingPrice) > 0)) return setError('Enter a selling price more than ₹0');
     if (code.trim() && state.products.some((x) => !x.archived && x.id !== product?.id && x.code.trim().toLowerCase() === code.trim().toLowerCase())) {
       return setError(`Product code ${code.trim()} is already used. Use a different code.`);
@@ -1932,7 +1933,6 @@ function ProductFormModal({
     try {
       await save.run(async () => {
         if (backend) {
-          if (category === '__new') await backend.createCategory(effectiveCategory);
           if (product) {
             await backend.updateProduct(product.id, {
               name: name.trim(),
@@ -1999,22 +1999,22 @@ function ProductFormModal({
           <Field label="Code / SKU">
             <input className="input" value={code} onChange={(e) => setCode(e.target.value)} placeholder="e.g. 101" />
           </Field>
-          <Field label="Category">
+          <Field
+            label="Category"
+            helper={categories.length === 0
+              ? (isOwner
+                ? 'No categories yet — add one in Manage Categories first.'
+                : 'No categories yet — ask the owner to add a category in Manage Categories.')
+              : undefined}
+          >
             <select
-              className="input" value={category}
+              className="input" value={category} disabled={categories.length === 0}
               onChange={(e) => setCategory(e.target.value)} aria-label="Category"
             >
-              {categories.map((c) => <option key={c} value={c}>{c}</option>)}
-              <option value="__new">+ Add new category…</option>
+              {categories.length === 0
+                ? <option value="">No categories</option>
+                : categories.map((c) => <option key={c} value={c}>{c}</option>)}
             </select>
-            {category === '__new' && (
-              <input
-                className="input" style={{ marginTop: 8 }} value={newCategory}
-                onChange={(e) => setNewCategory(e.target.value)}
-                placeholder="New category name"
-                aria-label="New category name" autoFocus
-              />
-            )}
           </Field>
           <Field label="Brand">
             <input className="input" value={brand} onChange={(e) => setBrand(e.target.value)} placeholder="e.g. Supreme" />
@@ -2178,6 +2178,7 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
 function ManageCategoriesModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
   const { state, isOwner, setState, toast, confirm, backend, refresh } = ctx;
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [newCategory, setNewCategory] = useState('');
   const [error, setError] = useState('');
   // Category being deleted while products still use it: owner picks where
   // those products move, then delete happens in one step.
@@ -2187,6 +2188,23 @@ function ManageCategoriesModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void
   const categories = allCategories(state);
   const usedCount = (name: string) =>
     state.products.filter((x) => x.category.toLowerCase() === name.toLowerCase()).length;
+
+  const doAdd = async () => {
+    const clean = newCategory.trim();
+    const problem = categoryNameError(state, clean);
+    if (problem) return setError(problem);
+    setError('');
+    try {
+      await save.run(async () => {
+        if (backend) { await backend.createCategory(clean); await refresh(); }
+        else setState(addCategory(state, clean));
+      });
+      setNewCategory('');
+      toast(`Category added · ${clean}`);
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(plainError(err));
+    }
+  };
 
   const doRename = async (oldName: string) => {
     const newName = (drafts[oldName] ?? oldName).trim();
@@ -2245,7 +2263,7 @@ function ManageCategoriesModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void
   if (!isOwner) {
     return (
       <Modal title="Manage Categories" onClose={onClose}>
-        <p className="muted">Only the shop owner can rename or delete categories.</p>
+        <p className="muted">Only the shop owner can add, rename or delete categories.</p>
         <div className="btn-row"><button className="btn secondary" onClick={onClose}>Close</button></div>
       </Modal>
     );
@@ -2255,9 +2273,25 @@ function ManageCategoriesModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void
     <Modal title="Manage Categories" onClose={onClose}>
       {error && <div className="error-box">{error}</div>}
       <p className="muted small" style={{ marginTop: 0 }}>
-        Rename updates every product in that category. Deleting a category
+        Add a category here, then pick it while adding a product. Rename
+        updates every product in that category. Deleting a category
         that products use first asks where to move those products.
       </p>
+      <form
+        className="add-category-row"
+        onSubmit={(e) => { e.preventDefault(); void doAdd(); }}
+      >
+        <span className="grow">
+          <label className="add-category-label" htmlFor="new-category-name">Add category</label>
+          <input
+            id="new-category-name" className="input" value={newCategory}
+            onChange={(e) => setNewCategory(e.target.value)}
+            placeholder="New category name" aria-label="New category name"
+            data-enter-submit
+          />
+        </span>
+        <SaveButton phase={save.phase} label="Add Category" savingLabel="Adding…" savedLabel="Added" />
+      </form>
       {categories.map((name) => {
         const used = usedCount(name);
         return (
