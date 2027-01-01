@@ -291,13 +291,6 @@ button.list-row:hover { background: #faf8f1; }
 .login-card h1 { font-size: 22px; }
 .login-card .sub { color: var(--muted); margin: 4px 0 20px; font-size: 14px; }
 .login-card .btn { width: 100%; padding: 13px; font-size: 16px; }
-.demo-hint {
-  margin-top: 18px; background: #faf8f1; border: 1px dashed var(--border);
-  border-radius: 10px; padding: 12px 14px; font-size: 13px; color: #4a544e;
-}
-.demo-hint button {
-  background: none; border: 0; color: var(--accent); font-weight: 700; padding: 2px 0; font-size: 13px;
-}
 
 /* ---------- print ---------- */
 #print-root { display: none; }
@@ -367,7 +360,7 @@ button.list-row:hover { background: #faf8f1; }
 .card, .stat, .product-card, .quick-actions button, .more-grid button {
   box-shadow: 0 1px 2px rgba(40,45,35,.05), 0 4px 14px rgba(40,45,35,.04);
 }
-.product-card, .quick-actions button, .more-grid button, .btn, .chip, .fast-item, .role-card {
+.product-card, .quick-actions button, .more-grid button, .btn, .chip, .fast-item {
   transition: transform .12s ease, border-color .15s ease, background .15s ease, box-shadow .15s ease;
 }
 .product-card:hover, .quick-actions button:hover, .more-grid button:hover {
@@ -629,15 +622,6 @@ button.list-row:hover { background: #faf8f1; }
 }
 .search-hint { padding: 10px 2px; }
 
-/* login polish */
-.role-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
-.role-card {
-  background: #fff; border: 1.5px solid var(--border); border-radius: 12px; padding: 14px 12px;
-  display: flex; flex-direction: column; align-items: flex-start; gap: 3px; text-align: left;
-}
-.role-card:hover { border-color: var(--accent); }
-.role-card.active { border-color: var(--accent); background: var(--accent-soft); }
-.role-ico { font-size: 20px; color: var(--accent-dark); }
 .login-card .save-btn { width: 100%; padding: 13px; font-size: 16px; }
 .shake { animation: shake .4s ease; }
 @keyframes shake {
@@ -740,11 +724,6 @@ button.list-row:hover { background: #faf8f1; }
 }
 
 /* screenshot-review fixes */
-.demo-hint .role-card {
-  background: #fff; border: 1.5px solid var(--border); border-radius: 12px;
-  padding: 14px 12px; color: var(--ink); font-size: 14.5px;
-}
-.demo-hint .role-card.active { border-color: var(--accent); background: var(--accent-soft); }
 .brand .brand-name { font-size: 15.5px; line-height: 1.3; }
 .closing-grid { grid-template-columns: repeat(5, 1fr); }
 @media (max-width: 899px) {

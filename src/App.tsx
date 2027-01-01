@@ -36,7 +36,11 @@ import {
   discountAmount,
   dueReminderText,
   homeSummary,
+  isLowStock,
+  lowStockProducts,
+  lowStockThreshold,
   allCategories,
+  RTC_CATEGORIES,
   findPartyByPhone,
   normalizePartyPhone,
   parseProductCsv,
@@ -64,15 +68,12 @@ import {
   fmtMoney,
   hashPassword,
   lastPurchaseRate,
-  loadSession,
-  loadState,
   partySummaries,
   profitLoss,
   recordPayment,
   round2,
   saveSession,
   saveState,
-  seedState,
   todayStr,
   uid,
   updateExpense,
@@ -91,11 +92,23 @@ import {
 import {
   backendConfig,
   createBackend,
-  isValidUsername,
+  employeeBlockedOnThisDevice,
   newRequestId,
   plainError,
   type BackendApi,
+  type DeviceSignals,
 } from './backend';
+
+function deviceSignals(): DeviceSignals {
+  return {
+    userAgent: navigator.userAgent || '',
+    viewportWidth: window.innerWidth || 0,
+    coarsePointer: typeof window.matchMedia === 'function'
+      && window.matchMedia('(pointer: coarse)').matches,
+    screenWidth: window.screen?.width || 0,
+    screenHeight: window.screen?.height || 0,
+  };
+}
 
 type View = { name: string; param?: string; data?: any };
 
@@ -110,9 +123,8 @@ interface Ctx {
   state: State;
   user: User;
   isOwner: boolean;
-  /** 'demo' = localStorage demo; 'backend' = secure Supabase backend. */
-  mode: 'demo' | 'backend';
-  /** Null in demo mode. In backend mode every write goes through here. */
+  mode: 'backend';
+  /** Every write goes through the secure backend. */
   backend: BackendApi | null;
   /** Re-fetch shared data from the server (backend mode). Returns fresh state. */
   refresh: () => Promise<State>;
@@ -493,18 +505,16 @@ function DueBadge({ total, due, status }: { total: number; due: number; status?:
   return <span className="badge amber">{fmtMoney(due)} due</span>;
 }
 
-function StockBadge({ p }: { p: Product }) {
+function StockBadge({ p, threshold }: { p: Product; threshold: number }) {
   if (p.stock <= 0) return <span className="badge red">Out of stock</span>;
-  if (p.stock <= p.lowStockQty) return <span className="badge amber">Low stock</span>;
+  if (p.stock <= threshold) return <span className="badge amber">Low stock</span>;
   return <span className="badge green">In stock</span>;
 }
 
 // ---------------------------------------------------------------- App shell
 
-// Backend mode is decided by env vars only (see src/backend.ts).
-// Demo mode: localStorage, demo logins, seeded data — unchanged.
-// Backend mode: Supabase Auth + RLS, shared data, NO demo seed/hints,
-// and never a silent fallback to demo data on error.
+// Secure backend only (see src/backend.ts). Without both Supabase env
+// vars the app shows a setup screen — there is no demo login.
 const backend: BackendApi | null =
   backendConfig.mode === 'backend' ? createBackend(backendConfig) : null;
 const isBackendMode = backendConfig.mode === 'backend';
@@ -540,15 +550,14 @@ function blankState(): State {
 
 export default function App() {
   useEnterNavigation();
-  const [state, setStateRaw] = useState<State>(() => (isBackendMode ? blankState() : loadState()));
-  const [sessionId, setSessionId] = useState<string | null>(() =>
-    isBackendMode ? null : loadSession(),
-  );
+  const [state, setStateRaw] = useState<State>(() => blankState());
+  const [sessionId, setSessionId] = useState<string | null>(null);
   const [backendUser, setBackendUser] = useState<User | null>(null);
   const [backendPhase, setBackendPhase] = useState<
     'checking' | 'signed-out' | 'ready' | 'error'
   >('checking');
   const [backendError, setBackendError] = useState('');
+  const [employeePhoneBlocked, setEmployeePhoneBlocked] = useState(false);
   const [initNonce, setInitNonce] = useState(0);
   const [view, setView] = useState<View>(() => viewFromHash());
   const [toasts, setToasts] = useState<{ id: number; msg: string; kind: string }[]>([]);
@@ -588,6 +597,15 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  /** Employee on a phone: sign out, clear everything, show the plain block screen. */
+  const blockEmployeeOnPhone = async () => {
+    await backend?.signOut().catch(() => undefined);
+    setBackendUser(null);
+    setStateRaw(blankState());
+    setBackendPhase('signed-out');
+    setEmployeePhoneBlocked(true);
+  };
+
   /** Fetch the shared shop data from the server and replace local state. */
   const refreshSeq = useRef(0);
   const refresh = async (): Promise<State> => {
@@ -626,6 +644,11 @@ export default function App() {
           setBackendPhase('signed-out');
           return;
         }
+        if (employeeBlockedOnThisDevice(me.role, deviceSignals())) {
+          // Existing employee session on a phone: no data loads, session ends.
+          await blockEmployeeOnPhone();
+          return;
+        }
         const fresh = await backend.fetchState(me);
         if (cancelled) return;
         setBackendUser(me);
@@ -653,6 +676,25 @@ export default function App() {
       window.removeEventListener('focus', onFocus);
     };
   }, [backendPhase]);
+
+  // If an employee session is open and the device becomes phone-sized
+  // (rotate/resize), block + sign out. Owner sessions are untouched.
+  useEffect(() => {
+    if (!backendUser || backendUser.role !== 'employee') return;
+    const check = () => {
+      if (employeeBlockedOnThisDevice('employee', deviceSignals())) {
+        void blockEmployeeOnPhone();
+      }
+    };
+    check();
+    window.addEventListener('resize', check);
+    window.addEventListener('orientationchange', check);
+    return () => {
+      window.removeEventListener('resize', check);
+      window.removeEventListener('orientationchange', check);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backendUser]);
 
   useEffect(() => {
     const t = window.setTimeout(() => setBooting(false), reducedMotion() ? 120 : 600);
@@ -860,16 +902,16 @@ export default function App() {
     </>
   );
 
-  if (backendConfig.mode === 'misconfigured') {
+  if (backendConfig.mode === 'misconfigured' || backendConfig.mode === 'unconfigured') {
     return (
       <>
         <div className="login-wrap">
           <div className="login-card">
             <div className="login-mark">!</div>
-            <h1>Setup incomplete</h1>
+            <h1>Backend not configured</h1>
             <p className="sub">
-              Only one of VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY is set.
-              Set both for the secure backend, or remove both for demo mode.
+              Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Vercel
+              (Settings → Environment Variables) and redeploy.
               See supabase/SETUP.md.
             </p>
           </div>
@@ -926,16 +968,38 @@ export default function App() {
     );
   }
 
+  if (!user && employeePhoneBlocked) {
+    return (
+      <>
+        <div className="login-wrap">
+          <div className="login-card">
+            <div className="login-mark">R</div>
+            <h1>RTC Hardware</h1>
+            <p className="sub">Employee login works on the shop computer only.</p>
+            <button className="btn" onClick={() => setEmployeePhoneBlocked(false)}>
+              Back to Login
+            </button>
+          </div>
+        </div>
+        {overlays}
+      </>
+    );
+  }
+
   if (!user) {
     return (
       <>
         <Login
-          state={state}
-          shopName={isBackendMode ? 'RTC Hardware' : state.settings.shopName}
-          backendMode={isBackendMode}
-          onBackendLogin={async (username, password) => {
+          shopName="RTC Hardware"
+          onBackendLogin={async (password) => {
             if (!backend) throw new Error('Backend is not configured.');
-            const me = await backend.signIn(username, password);
+            const me = await backend.signIn(password);
+            if (employeeBlockedOnThisDevice(me.role, deviceSignals())) {
+              // Valid employee password on a phone: sign straight back out,
+              // load no shop data, show the computer-only screen.
+              await blockEmployeeOnPhone();
+              throw new Error('__employee_phone__');
+            }
             const fresh = await backend.fetchState(me);
             setBackendUser(me);
             setStateRaw(fresh);
@@ -943,10 +1007,6 @@ export default function App() {
             return me;
           }}
           onLogin={(u) => {
-            if (!isBackendMode) {
-              setSessionId(u.id);
-              saveSession(u.id);
-            }
             setView({ name: 'dashboard' });
             toast(['Shop', 'Counter'].includes(u.name.split(' ')[0]) ? 'Welcome back' : `Welcome back, ${u.name.split(' ')[0]}`, 'info');
           }}
@@ -958,7 +1018,7 @@ export default function App() {
 
   const ctx: Ctx = {
     state, user, isOwner,
-    mode: isBackendMode ? 'backend' : 'demo',
+    mode: 'backend',
     backend,
     refresh,
     go, setState, toast, confirm, printDoc,
@@ -1021,7 +1081,7 @@ export default function App() {
         </nav>
         <div className="sidebar-foot">
           <div className="who">{user.name}</div>
-          <div className="role">{user.role} · {user.username}</div>
+          <div className="role">{user.role === 'owner' ? 'Owner' : 'Employee'}</div>
           <button className="logout-btn" onClick={logout}>Logout</button>
         </div>
       </aside>
@@ -1030,7 +1090,7 @@ export default function App() {
         <header className="topbar">
           <div>
             <div className="brand-name">{state.settings.shopName}</div>
-            <div className="who">{user.name} · {user.role}</div>
+            <div className="who">{user.name} · {user.role === 'owner' ? 'Owner' : 'Employee'}</div>
           </div>
           <div className="topbar-actions">
             <button onClick={() => setSearchOpen(true)} aria-label="Search">Search</button>
@@ -1236,75 +1296,49 @@ function CurrentView({
 // ---------------------------------------------------------------- Login
 
 function Login({
-  state, shopName, onLogin, backendMode = false, onBackendLogin,
+  shopName, onLogin, onBackendLogin,
 }: {
-  state: State;
   shopName: string;
   onLogin: (u: User) => void;
-  backendMode?: boolean;
-  onBackendLogin?: (username: string, password: string) => Promise<User>;
+  onBackendLogin: (password: string) => Promise<User>;
 }) {
-  const [username, setUsername] = useState('');
+  // Password-only login, as the client asked: one password field, no id.
+  // The owner password opens the owner side, the employee password opens
+  // the employee side (see signInPasswordOnly in backend.ts).
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
-  const [shakeKey, setShakeKey] = useState(0);
   const save = useSave();
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     try {
-      const u = await save.run(async () => {
-        if (backendMode) {
-          if (!isValidUsername(username)) {
-            throw new Error('Wrong username or password. Please try again.');
-          }
-          return onBackendLogin!(username, password);
-        }
-        const found = state.users.find(
-          (x) => x.username.toLowerCase() === username.trim().toLowerCase() && x.passwordHash === hashPassword(password),
-        );
-        if (!found) throw new Error('Wrong username or password. Please try again.');
-        if (!found.active) throw new Error('This login is deactivated. Ask the owner to activate it.');
-        return found;
-      });
+      const u = await save.run(() => onBackendLogin(password));
       onLogin(u);
     } catch (err) {
-      if (err instanceof Error && err.message !== '__busy__') {
+      if (err instanceof Error && err.message !== '__busy__' && err.message !== '__employee_phone__') {
         setError(err.message);
-        setShakeKey((k) => k + 1);
         window.setTimeout(() => document.getElementById('login-password')?.focus(), 30);
       }
     }
   };
 
-  const fillDemo = (role: 'owner' | 'employee') => {
-    setUsername(role);
-    setPassword(role === 'owner' ? 'owner123' : 'employee123');
-    setError('');
-  };
-
   return (
     <div className="login-wrap">
-      <form className={`login-card${error ? ' shake' : ''}`} onSubmit={submit} key={shakeKey ? 'login' : 'login'}>
+      <form className={`login-card${error ? ' shake' : ''}`} onSubmit={submit}>
         <div className="login-mark">{(shopName || 'H').trim().charAt(0).toUpperCase()}</div>
         <h1>{shopName}</h1>
-        <p className="sub">Stock, purchases, sales and profit — in one simple system.</p>
+        <p className="sub">Enter your password to open the shop system.</p>
         {error && <div className="error-box">{error}</div>}
-        <Field label="Username">
-          <input
-            className="input input-lg" value={username} onChange={(e) => setUsername(e.target.value)}
-            autoComplete="username" placeholder="Enter username" required autoFocus
-          />
-        </Field>
         <Field label="Password">
           <span className="input-wrap">
             <input
               id="login-password"
               className="input input-lg has-suffix" type={showPassword ? 'text' : 'password'}
               value={password} onChange={(e) => setPassword(e.target.value)}
-              autoComplete="current-password" placeholder="Enter password" required data-enter-submit
+              autoComplete="current-password" placeholder="Enter password" required autoFocus
+              data-enter-submit
             />
             <button
               type="button" className="input-suffix-btn" onClick={() => setShowPassword(!showPassword)}
@@ -1315,23 +1349,6 @@ function Login({
           </span>
         </Field>
         <SaveButton phase={save.phase} label="Login" savingLabel="Checking…" savedLabel="Welcome!" />
-        {!backendMode && (
-        <div className="demo-hint">
-          <strong>Demo logins</strong> — tap a card to fill:
-          <div className="role-cards">
-            <button type="button" className={`role-card${username === 'owner' ? ' active' : ''}`} onClick={() => fillDemo('owner')}>
-              <span className="role-ico">⚿</span>
-              <span className="strong">Owner</span>
-              <span className="muted small">owner / owner123<br />Sees profit &amp; reports</span>
-            </button>
-            <button type="button" className={`role-card${username === 'employee' ? ' active' : ''}`} onClick={() => fillDemo('employee')}>
-              <span className="role-ico">◉</span>
-              <span className="strong">Employee</span>
-              <span className="muted small">employee / employee123<br />Billing &amp; stock only</span>
-            </button>
-          </div>
-        </div>
-        )}
       </form>
     </div>
   );
@@ -1356,7 +1373,8 @@ function Dashboard({
   const expensesToday = round2(todayExpenses.reduce((a, e) => a + e.amount, 0));
   const plToday = useMemo(() => profitLoss(state, today, today), [state, today]);
   const margin = salesToday > 0 ? Math.round((plToday.grossProfit / salesToday) * 100) : 0;
-  const lowStock = state.products.filter((x) => !x.archived && x.stock <= x.lowStockQty);
+  const threshold = lowStockThreshold(state);
+  const lowStock = lowStockProducts(state);
   const receivable = round2(partySummaries(state, 'customer').reduce((a, x) => a + x.due, 0));
   const payable = round2(partySummaries(state, 'supplier').reduce((a, x) => a + x.due, 0));
   const stockValue = round2(state.products.filter((x) => !x.archived).reduce((a, x) => a + x.stock * x.avgCost, 0));
@@ -1436,7 +1454,7 @@ function Dashboard({
     go('purchase-new', undefined, {
       supplierName: last?.supplierName || '',
       supplierPhone: last?.supplierPhone || '',
-      items: [{ label: productLabel(product), qty: String(suggestedReorderQty(product)), rate: isOwner && last ? String(last.rate) : '' }],
+      items: [{ label: productLabel(product), qty: String(suggestedReorderQty(product, threshold)), rate: isOwner && last ? String(last.rate) : '' }],
     });
   };
 
@@ -1801,11 +1819,11 @@ function Dashboard({
                   <span className="strong">{prod.name}</span>
                   <br />
                   <span className="muted small">
-                    Stock {prod.stock} {prod.unit} · alert below {prod.lowStockQty} · order {suggestedReorderQty(prod)} {prod.unit}
+                    Stock {prod.stock} {prod.unit} · alert at {threshold} or below · order {suggestedReorderQty(prod, threshold)} {prod.unit}
                   </span>
                 </button>
                 <span className="low-actions">
-                  <StockBadge p={prod} />
+                  <StockBadge p={prod} threshold={threshold} />
                   <button className="btn small" onClick={() => purchasePrefill(prod.id)}>Purchase</button>
                 </span>
               </div>
@@ -1882,16 +1900,13 @@ function ProductFormModal({
   const { state, isOwner, setState, toast, backend, refresh } = ctx;
   const [name, setName] = useState(product?.name || '');
   const [code, setCode] = useState(product?.code || '');
-  const [category, setCategory] = useState(product?.category || 'General');
+  const [category, setCategory] = useState(product?.category || 'Asian paints');
   const [newCategory, setNewCategory] = useState('');
   const [brand, setBrand] = useState(product?.brand || '');
   const [unit, setUnit] = useState(product?.unit || 'pcs');
   const [sellingPrice, setSellingPrice] = useState(product ? String(product.sellingPrice) : '');
   const [openingStock, setOpeningStock] = useState(product ? String(product.openingStock) : '0');
   const [openingCost, setOpeningCost] = useState(product ? String(product.openingCost) : '');
-  const [lowStockQty, setLowStockQty] = useState(
-    product ? String(product.lowStockQty) : String(state.settings.defaultLowStock),
-  );
   const [error, setError] = useState('');
   const save = useSave();
   const requestId = useRef(newRequestId());
@@ -1899,7 +1914,7 @@ function ProductFormModal({
     const cats = allCategories(state);
     const current = product?.category?.trim();
     if (current && !cats.some((c) => c.toLowerCase() === current.toLowerCase())) return [...cats, current];
-    return cats.length ? cats : ['General'];
+    return cats.length ? cats : [...RTC_CATEGORIES];
   })();
   const effectiveCategory = category === '__new' ? newCategory.trim() : category;
 
@@ -1913,7 +1928,6 @@ function ProductFormModal({
     }
     if (!product && (!isValidNumberText(openingStock) || num(openingStock) < 0)) return setError('Opening stock cannot be negative');
     if (!product && isOwner && (!isValidNumberText(openingCost) || num(openingCost) < 0)) return setError('Opening cost cannot be negative');
-    if (!isValidNumberText(lowStockQty) || num(lowStockQty) < 0) return setError('Low-stock alert qty cannot be negative');
     setError('');
     try {
       await save.run(async () => {
@@ -1927,7 +1941,6 @@ function ProductFormModal({
               brand: brand.trim(),
               unit,
               sellingPrice: num(sellingPrice),
-              lowStockQty: num(lowStockQty),
             });
           } else {
             await backend.createProduct({
@@ -1939,7 +1952,6 @@ function ProductFormModal({
               sellingPrice: num(sellingPrice),
               openingStock: num(openingStock),
               openingCost: isOwner ? num(openingCost) : 0,
-              lowStockQty: num(lowStockQty),
             }, requestId.current);
           }
           await refresh();
@@ -1952,7 +1964,6 @@ function ProductFormModal({
               brand: brand.trim(),
               unit,
               sellingPrice: num(sellingPrice),
-              lowStockQty: num(lowStockQty),
             }),
           );
         } else {
@@ -1966,7 +1977,6 @@ function ProductFormModal({
               sellingPrice: num(sellingPrice),
               openingStock: num(openingStock),
               openingCost: isOwner ? num(openingCost) : 0,
-              lowStockQty: num(lowStockQty),
             }),
           );
         }
@@ -2001,7 +2011,7 @@ function ProductFormModal({
               <input
                 className="input" style={{ marginTop: 8 }} value={newCategory}
                 onChange={(e) => setNewCategory(e.target.value)}
-                placeholder="New category name, e.g. Sanitary"
+                placeholder="New category name"
                 aria-label="New category name" autoFocus
               />
             )}
@@ -2016,12 +2026,6 @@ function ProductFormModal({
           </Field>
           <Field label="Selling price" helper="Price per unit for customers">
             <MoneyInput value={sellingPrice} onChange={setSellingPrice} ariaLabel="Selling price" />
-          </Field>
-          <Field label="Low stock alert qty" helper="Warn me below this qty">
-            <span className="input-wrap">
-              <input className="input has-suffix" type="number" min="0" step="any" inputMode="decimal" value={lowStockQty} onChange={(e) => setLowStockQty(e.target.value)} />
-              <span className="input-suffix">{unit}</span>
-            </span>
           </Field>
           {!product && (
             <>
@@ -2064,7 +2068,7 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
   const products = state.products
     .filter((p) => !p.archived)
     .filter((p) => category === 'All' || p.category === category)
-    .filter((p) => !lowOnly || p.stock <= p.lowStockQty)
+    .filter((p) => !lowOnly || isLowStock(p, lowStockThreshold(state)))
     .filter((p) => {
       const q = search.trim().toLowerCase();
       return !q || p.name.toLowerCase().includes(q) || p.code.toLowerCase().includes(q) || p.brand.toLowerCase().includes(q);
@@ -2154,7 +2158,7 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
                   </>
                 )}
               </div>
-              <div style={{ marginTop: 10 }}><StockBadge p={p} /></div>
+              <div style={{ marginTop: 10 }}><StockBadge p={p} threshold={lowStockThreshold(state)} /></div>
             </button>
           );
         })}
@@ -2172,9 +2176,13 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
 }
 
 function ManageCategoriesModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
-  const { state, setState, toast, confirm, backend, refresh } = ctx;
+  const { state, isOwner, setState, toast, confirm, backend, refresh } = ctx;
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
+  // Category being deleted while products still use it: owner picks where
+  // those products move, then delete happens in one step.
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [moveTo, setMoveTo] = useState('');
   const save = useSave();
   const categories = allCategories(state);
   const usedCount = (name: string) =>
@@ -2196,47 +2204,116 @@ function ManageCategoriesModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void
     }
   };
 
-  const doDelete = async (name: string) => {
-    const ok = await confirm({
-      title: `Delete category “${name}”?`,
-      message: 'Only unused categories can be deleted.',
-      confirmLabel: 'Delete Category',
-      danger: true,
-    });
-    if (!ok) return;
+  const runDelete = async (name: string, target?: string) => {
     setError('');
     try {
       await save.run(async () => {
-        if (backend) { await backend.deleteCategory(name); await refresh(); }
-        else setState(deleteCategory(state, name));
+        if (backend) { await backend.deleteCategory(name, target); await refresh(); }
+        else setState(deleteCategory(state, name, target));
       });
-      toast('Category deleted');
+      setDeleting(null);
+      toast(target
+        ? `Category “${name}” deleted — products moved to ${target}`
+        : `Category “${name}” deleted`);
     } catch (err) {
       if (err instanceof Error && err.message !== '__busy__') setError(err.message);
     }
   };
 
+  const doDelete = async (name: string) => {
+    if (categories.length <= 1) {
+      return setError('Keep at least one category — products need a category.');
+    }
+    const used = usedCount(name);
+    if (used > 0) {
+      // Never orphan products: ask where they move first.
+      const others = categories.filter((c) => c.toLowerCase() !== name.toLowerCase());
+      setMoveTo(others[0] || '');
+      setDeleting(name);
+      setError('');
+      return;
+    }
+    const ok = await confirm({
+      title: `Delete category “${name}”?`,
+      message: 'No products use this category, so nothing else changes.',
+      confirmLabel: 'Delete Category',
+      danger: true,
+    });
+    if (ok) await runDelete(name);
+  };
+
+  if (!isOwner) {
+    return (
+      <Modal title="Manage Categories" onClose={onClose}>
+        <p className="muted">Only the shop owner can rename or delete categories.</p>
+        <div className="btn-row"><button className="btn secondary" onClick={onClose}>Close</button></div>
+      </Modal>
+    );
+  }
+
   return (
     <Modal title="Manage Categories" onClose={onClose}>
       {error && <div className="error-box">{error}</div>}
-      <p className="muted small">Rename updates every product in that category. Delete works only when no product uses it.</p>
-      {categories.map((name) => (
-        <form key={name} className="category-row" onSubmit={(e) => { e.preventDefault(); void doRename(name); }}>
-          <span className="grow">
-            <input
-              className="input" value={drafts[name] ?? name}
-              onChange={(e) => setDrafts({ ...drafts, [name]: e.target.value })}
-              aria-label={`Category ${name}`}
-            />
-            <span className="muted small">{usedCount(name)} product(s)</span>
-          </span>
-          <button className="btn secondary small" type="submit" disabled={save.busy}>Rename</button>
-          <button className="btn danger small" type="button" onClick={() => doDelete(name)} disabled={save.busy}>Delete</button>
-        </form>
-      ))}
+      <p className="muted small" style={{ marginTop: 0 }}>
+        Rename updates every product in that category. Deleting a category
+        that products use first asks where to move those products.
+      </p>
+      {categories.map((name) => {
+        const used = usedCount(name);
+        return (
+          <form key={name} className="category-row" onSubmit={(e) => { e.preventDefault(); void doRename(name); }}>
+            <span className="grow">
+              <input
+                className="input" value={drafts[name] ?? name}
+                onChange={(e) => setDrafts({ ...drafts, [name]: e.target.value })}
+                aria-label={`Category ${name}`}
+              />
+              <span className="muted small">
+                {used === 0 ? 'No products' : `${used} product${used === 1 ? '' : 's'}`}
+              </span>
+            </span>
+            <button className="btn secondary small" type="submit" disabled={save.busy}>Rename</button>
+            <button
+              className="btn danger small" type="button" disabled={save.busy}
+              onClick={() => void doDelete(name)} aria-label={`Delete category ${name}`}
+            >
+              Delete
+            </button>
+          </form>
+        );
+      })}
       <div className="btn-row" style={{ marginTop: 14 }}>
         <button className="btn secondary" onClick={onClose}>Close</button>
       </div>
+
+      {deleting && (
+        <Modal title={`Delete category “${deleting}”?`} onClose={() => setDeleting(null)}>
+          <p style={{ marginTop: 0 }}>
+            <strong>{usedCount(deleting)} product{usedCount(deleting) === 1 ? '' : 's'}</strong>{' '}
+            use this category. Move {usedCount(deleting) === 1 ? 'it' : 'them'} to another
+            category, then “{deleting}” is deleted.
+          </p>
+          <Field label="Move products to">
+            <select
+              className="input" value={moveTo} aria-label="Move products to category"
+              onChange={(e) => setMoveTo(e.target.value)}
+            >
+              {categories
+                .filter((c) => c.toLowerCase() !== deleting.toLowerCase())
+                .map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </Field>
+          <div className="btn-row">
+            <SaveButton
+              phase={save.phase} label="Move & Delete" type="button"
+              onClick={() => void runDelete(deleting, moveTo)}
+            />
+            <button className="btn secondary" type="button" onClick={() => setDeleting(null)} disabled={save.busy}>
+              Cancel
+            </button>
+          </div>
+        </Modal>
+      )}
     </Modal>
   );
 }
@@ -2351,7 +2428,7 @@ function ImportProductsModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void }
       {error && <div className="error-box">{error}</div>}
       <p className="muted small" style={{ marginTop: 0 }}>
         Bring your full catalogue in one go. Columns: name, code, category,
-        brand, unit, selling price, opening stock, opening cost, low stock alert.
+        brand, unit, selling price, opening stock, opening cost.
       </p>
       <div className="btn-row" style={{ marginBottom: 12 }}>
         <button
@@ -2541,7 +2618,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       supplierPhone: last?.supplierPhone || '',
       items: [{
         label: productLabel(product),
-        qty: String(suggestedReorderQty(product)),
+        qty: String(suggestedReorderQty(product, lowStockThreshold(state))),
         rate: isOwner && last ? String(last.rate) : '',
       }],
     });
@@ -2556,8 +2633,8 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
           <div className="sub">{[product.code, product.brand, product.category].filter(Boolean).join(' · ')}</div>
         </div>
         <div className="btn-row">
-          {product.stock <= product.lowStockQty && (
-            <button className="btn" onClick={purchaseThis}>Purchase {suggestedReorderQty(product)} {product.unit}</button>
+          {isLowStock(product, lowStockThreshold(state)) && (
+            <button className="btn" onClick={purchaseThis}>Purchase {suggestedReorderQty(product, lowStockThreshold(state))} {product.unit}</button>
           )}
           <button className="btn secondary" onClick={() => setShowEdit(true)}>Edit</button>
           {isOwner && <button className="btn danger" onClick={doArchive}>Remove Product</button>}
@@ -2568,7 +2645,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
         <div className="stat">
           <div className="label">Current Stock</div>
           <div className="value">{product.stock} {product.unit}</div>
-          <div className="note"><StockBadge p={product} /></div>
+          <div className="note"><StockBadge p={product} threshold={lowStockThreshold(state)} /></div>
         </div>
         <div className="stat">
           <div className="label">Selling Price</div>
@@ -2602,7 +2679,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
             <span className="k">Opening stock</span>
             <span>{product.openingStock} {product.unit} at {fmtMoney(product.openingCost)}</span>
             <span className="k">Low stock alert</span>
-            <span>Below {product.lowStockQty} {product.unit}</span>
+            <span>At {lowStockThreshold(state)} {product.unit} or below (shop-wide, set in Settings)</span>
           </div>
         </div>
       )}
@@ -3392,7 +3469,7 @@ function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
           const next = updatePurchase(state, editPurchase.id, {
             supplierName, supplierPhone, date, billNo, items,
             discount: num(discount), paid: paidAmount, paymentMode,
-            createdBy: user.username,
+            createdBy: user.name,
           });
           setState(next);
           const updated = next.purchases.find((x) => x.id === editPurchase.id);
@@ -3408,7 +3485,7 @@ function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
           discount: num(discount),
           paid: paidAmount,
           paymentMode,
-          createdBy: user.username,
+          createdBy: user.name,
         });
         setState(result.state);
         return result.purchase;
@@ -4181,7 +4258,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
         const input = {
           customerName, customerPhone, date,
           validityDays: Math.max(1, Math.round(num(validityDays)) || 7),
-          items, discount: num(discount), createdBy: user.username,
+          items, discount: num(discount), createdBy: user.name,
         };
         const result = await save.run(async () => {
           if (backend) {
@@ -4242,7 +4319,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
           const next = updateSale(state, editSale.id, {
             customerName, customerPhone, date, items,
             discount: num(discount), paid: paidAmount, paymentMode,
-            createdBy: user.username,
+            createdBy: user.name,
           });
           setState(next);
           const sale = next.sales.find((x) => x.id === editSale.id);
@@ -4257,7 +4334,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
           discount: num(discount),
           paid: paidAmount,
           paymentMode,
-          createdBy: user.username,
+          createdBy: user.name,
           estimateId: convertEstimate?.id,
           priceBasis: convertEstimate ? priceBasis : undefined,
         });
@@ -4723,7 +4800,7 @@ function ExpenseFormModal({ ctx, expenseId, onClose }: { ctx: Ctx; expenseId?: s
         } else if (existing) {
           setState(updateExpense(state, existing.id, { date, category: finalCategory, amount: num(amount), paymentMode, note: note.trim() }));
         } else {
-          setState(addExpense(state, { date, category: finalCategory, amount: num(amount), paymentMode, note: note.trim(), createdBy: user.username }));
+          setState(addExpense(state, { date, category: finalCategory, amount: num(amount), paymentMode, note: note.trim(), createdBy: user.name }));
         }
       });
       toast(existing ? 'Expense updated' : `Expense added · ${finalCategory} ${fmtMoney(num(amount))}`);
@@ -5385,58 +5462,12 @@ function Reports({ ctx }: { ctx: Ctx }) {
 
 function Users({ ctx }: { ctx: Ctx }) {
   const { state, user, setState, toast, backend, refresh } = ctx;
-  const [showAdd, setShowAdd] = useState(false);
   const [resetFor, setResetFor] = useState<User | null>(null);
   const [renameFor, setRenameFor] = useState<User | null>(null);
   const [renameName, setRenameName] = useState('');
-  const [name, setName] = useState('');
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [error, setError] = useState('');
   const save = useSave();
-
-  const addEmployee = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-    const uname = username.trim().toLowerCase();
-    if (!name.trim() || !uname || password.length < 6) {
-      return setError('Enter name, username and a password of at least 6 characters');
-    }
-    if (backend && !isValidUsername(uname)) {
-      return setError('Username must be 3-32 characters: small letters, numbers, dot, dash or underscore');
-    }
-    if (state.users.some((u) => u.username.toLowerCase() === uname)) {
-      return setError('This username is already taken');
-    }
-    try {
-      await save.run(async () => {
-        if (backend) {
-          await backend.manageEmployee({
-            action: 'create', name: name.trim(), username: uname, password,
-          });
-          await refresh();
-        } else {
-          const next = clone(state);
-          next.users.push({
-            id: uid('user'),
-            name: name.trim(),
-            username: uname,
-            passwordHash: hashPassword(password),
-            role: 'employee',
-            active: true,
-          });
-          setState(next);
-        }
-      });
-    } catch (err) {
-      if (err instanceof Error && err.message !== '__busy__') setError(plainError(err));
-      return;
-    }
-    setName(''); setUsername(''); setPassword('');
-    setShowAdd(false);
-    toast('Employee login created');
-  };
 
   const toggleActive = async (u: User) => {
     if (u.id === user.id) return; // owner can never switch self off
@@ -5528,9 +5559,12 @@ function Users({ ctx }: { ctx: Ctx }) {
       <div className="page-head">
         <div>
           <h1>Users</h1>
-          <div className="sub">Owner sees everything. Employees cannot see cost price, profit, reports or settings.</div>
+          <div className="sub">
+            Login is password only — the owner password opens the owner side, the employee
+            password opens the employee side. The two passwords must be different.
+            Employee can see purchase rates, but not average cost, profit, reports or settings.
+          </div>
         </div>
-        <button className="btn" onClick={() => setShowAdd(true)}>+ Add Employee</button>
       </div>
       <div className="card" style={{ padding: '4px 16px' }}>
         {state.users.map((u) => (
@@ -5541,7 +5575,7 @@ function Users({ ctx }: { ctx: Ctx }) {
               {!u.active && <span className="badge red">login off</span>}
               <br />
               <span className="muted small">
-                Username: {u.username}
+                {u.role === 'owner' ? 'Owner password' : 'Employee password'}
                 {u.role === 'employee' && (
                   <> · Login: <strong className={u.active ? 'pos' : 'neg'}>{u.active ? 'On' : 'Off'}</strong></>
                 )}
@@ -5552,7 +5586,7 @@ function Users({ ctx }: { ctx: Ctx }) {
                 Edit Name
               </button>
               <button className="btn secondary small" onClick={() => { setResetFor(u); setError(''); }}>
-                {u.id === user.id ? 'Change My Password' : 'Reset Password'}
+                {u.role === 'owner' ? 'Change Owner Password' : 'Change Employee Password'}
               </button>
               {u.role === 'employee' && (
                 <button
@@ -5571,29 +5605,18 @@ function Users({ ctx }: { ctx: Ctx }) {
         ))}
       </div>
 
-      {showAdd && (
-        <Modal title="Add Employee Login" onClose={() => setShowAdd(false)}>
-          <form onSubmit={addEmployee}>
-            {error && <div className="error-box">{error}</div>}
-            <Field label="Employee name">
-              <input className="input input-lg" value={name} onChange={(e) => setName(e.target.value)} required autoFocus placeholder="e.g. Raju Kumar" />
-            </Field>
-            <Field label="Username" hint="used for login">
-              <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} required />
-            </Field>
-            <Field label="Password" hint="at least 6 characters">
-              <input className="input" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
-            </Field>
-            <div className="btn-row">
-              <SaveButton phase={save.phase} label="Create Login" />
-              <button className="btn secondary" type="button" onClick={() => setShowAdd(false)} disabled={save.busy}>Cancel</button>
-            </div>
-          </form>
-        </Modal>
+      {!state.users.some((u) => u.role === 'employee') && (
+        <div className="card">
+          <p className="muted">
+            Employee login is not created yet. It is created once during setup
+            (see supabase/SETUP.md) — after that, the employee password can be
+            changed and switched on/off from here.
+          </p>
+        </div>
       )}
 
       {renameFor && (
-        <Modal title={`Edit name for ${renameFor.username}`} onClose={() => setRenameFor(null)}>
+        <Modal title={`Edit name — ${renameFor.name}`} onClose={() => setRenameFor(null)}>
           <form onSubmit={doRename}>
             {error && <div className="error-box">{error}</div>}
             <Field label="Display name">
@@ -5608,10 +5631,15 @@ function Users({ ctx }: { ctx: Ctx }) {
       )}
 
       {resetFor && (
-        <Modal title={`New password for ${resetFor.name}`} onClose={() => setResetFor(null)}>
+        <Modal title={resetFor.role === 'owner' ? 'Change owner password' : 'Change employee password'} onClose={() => setResetFor(null)}>
           <form onSubmit={doReset}>
             {error && <div className="error-box">{error}</div>}
-            <Field label="New password" hint="at least 6 characters">
+            <Field
+              label={resetFor.role === 'owner' ? 'New owner password' : 'New employee password'}
+              hint={resetFor.role === 'owner'
+                ? 'at least 6 characters · must be different from the employee password'
+                : 'at least 6 characters · must be different from the owner password'}
+            >
               <input className="input" type="text" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required />
             </Field>
             <div className="btn-row">
@@ -5647,7 +5675,7 @@ function Settings({ ctx }: { ctx: Ctx }) {
     if (phone.trim() && !normalizePartyPhone(phone)) return setError('Shop phone must be a valid 10-digit mobile number, or leave it blank');
     if (gstin.trim() && !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(gstin.trim().toUpperCase())) return setError('GSTIN format looks wrong — check it or leave it blank');
     if (invoicePrefix.trim().length > 12) return setError('Invoice prefix is too long — keep it short, like INV-');
-    if (!isValidNumberText(defaultLowStock) || num(defaultLowStock) < 0) return setError('Default low-stock alert qty cannot be negative');
+    if (!isValidNumberText(defaultLowStock) || num(defaultLowStock) < 0) return setError('Low stock alert qty cannot be negative');
     setError('');
     try {
       await save.run(async () => {
@@ -5738,18 +5766,6 @@ function Settings({ ctx }: { ctx: Ctx }) {
     reader.readAsText(file);
   };
 
-  const resetDemo = async () => {
-    const ok = await confirm({
-      title: 'Reset to demo data?',
-      message: 'All current products, bills and expenses will be replaced with sample data.',
-      confirmLabel: 'Reset to Demo',
-      danger: true,
-    });
-    if (!ok) return;
-    setState(seedState());
-    toast('Demo data restored');
-    go('dashboard');
-  };
 
   const clearAll = async () => {
     if (backend && dangerText.trim() !== 'CLEAR ALL DATA') {
@@ -5815,7 +5831,7 @@ function Settings({ ctx }: { ctx: Ctx }) {
             <Field label="Invoice prefix" hint="bill numbers like INV-0001">
               <input className="input" value={invoicePrefix} onChange={(e) => setInvoicePrefix(e.target.value)} />
             </Field>
-            <Field label="Default low-stock alert qty" helper="For new products">
+            <Field label="Low stock alert qty" helper="Every product warns at this stock or below">
               <input className="input" type="number" min="0" step="any" inputMode="decimal" value={defaultLowStock} onChange={(e) => setDefaultLowStock(e.target.value)} />
             </Field>
             <Field label="Bill print size" helper="A4 invoice or thermal receipt">
@@ -5859,7 +5875,7 @@ function Settings({ ctx }: { ctx: Ctx }) {
       </div>
 
       <div className="card">
-        <h2>{backend ? 'Fresh Start' : 'Demo / Fresh Start'}</h2>
+        <h2>Fresh Start</h2>
         {backend && (
           <>
             <p className="muted small">
@@ -5885,9 +5901,6 @@ function Settings({ ctx }: { ctx: Ctx }) {
           </>
         )}
         <div className="btn-row">
-          {!backend && (
-            <button className="btn secondary" onClick={resetDemo}>Reset to Demo Data</button>
-          )}
           <button className="btn danger" onClick={clearAll}>Clear All Data (Start Fresh)</button>
         </div>
       </div>

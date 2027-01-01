@@ -54,6 +54,8 @@ create table if not exists public.shop_settings (
   address text not null default '',
   gstin text not null default '',
   invoice_prefix text not null default 'INV-',
+  -- Shop-wide low-stock threshold: product is low when stock <= this.
+  -- Owner changes it in Settings; there is no per-product alert qty.
   default_low_stock numeric(12,2) not null default 10 check (default_low_stock >= 0),
   next_bill_seq int not null default 1 check (next_bill_seq >= 1),
   next_estimate_seq int not null default 1 check (next_estimate_seq >= 1),
@@ -75,11 +77,13 @@ create table if not exists public.products (
   id uuid primary key default gen_random_uuid(),
   name text not null check (length(trim(name)) > 0),
   code text not null default '',
-  category text not null default 'General',
+  category text not null default 'Asian paints',
   brand text not null default '',
   unit text not null default 'pcs',
   selling_price numeric(12,2) not null default 1 check (selling_price > 0),
   stock numeric(12,2) not null default 0 check (stock >= 0),
+  -- Deprecated per-product alert column, kept for compatibility only.
+  -- Nothing reads it; shop_settings.default_low_stock is the only rule.
   low_stock_qty numeric(12,2) not null default 10 check (low_stock_qty >= 0),
   archived boolean not null default false,
   created_by uuid references public.profiles (id),
@@ -117,15 +121,29 @@ end $$;
 create table if not exists public.categories (
   id uuid primary key default gen_random_uuid(),
   name text not null check (length(trim(name)) > 0),
+  sort_order int not null default 999,
   created_by uuid references public.profiles (id),
   created_at timestamptz not null default now()
 );
+alter table public.categories
+  add column if not exists sort_order int not null default 999;
 create unique index if not exists idx_categories_name_lower
   on public.categories (lower(name));
-insert into public.categories (name) values
-  ('General'), ('Cement & Sand'), ('Steel'), ('Paint'), ('Plumbing'),
-  ('Tools'), ('Fittings'), ('Wood'), ('Electrical'), ('Tiles')
+-- RTC Hardware categories, exact spelling and order (1 Jan 2027).
+insert into public.categories (name, sort_order) values
+  ('Asian paints', 1), ('Birla opus', 2), ('F cpvc', 3), ('F upvc', 4),
+  ('K cpvc', 5), ('K upvc', 6), ('KING', 7), ('ASTRAL', 8),
+  ('PIDILITE', 9), ('LOCK', 10), ('DEEP PAINTS', 11), ('AQ', 12),
+  ('BIRLA', 13), ('BRUSH', 14)
 on conflict do nothing;
+update public.categories c set sort_order = v.sort_order, name = v.name
+from (values
+  ('Asian paints', 1), ('Birla opus', 2), ('F cpvc', 3), ('F upvc', 4),
+  ('K cpvc', 5), ('K upvc', 6), ('KING', 7), ('ASTRAL', 8),
+  ('PIDILITE', 9), ('LOCK', 10), ('DEEP PAINTS', 11), ('AQ', 12),
+  ('BIRLA', 13), ('BRUSH', 14)
+) as v(name, sort_order)
+where lower(c.name) = lower(v.name);
 
 -- ---------------------------------------------------------------- parties
 create table if not exists public.suppliers (
@@ -494,7 +512,7 @@ returns trigger
 language plpgsql security definer set search_path = ''
 as $$
 begin
-  new.category := coalesce(nullif(trim(new.category), ''), 'General');
+  new.category := coalesce(nullif(trim(new.category), ''), 'Asian paints');
   new.code := trim(coalesce(new.code, ''));
   new.name := trim(new.name);
   new.brand := trim(coalesce(new.brand, ''));
@@ -665,7 +683,7 @@ grant update (shop_name, phone, address, gstin, invoice_prefix,
 
 grant select on public.products to authenticated;
 -- stock / archived deliberately NOT updatable directly (RPC only).
-grant update (name, code, category, brand, unit, selling_price, low_stock_qty)
+grant update (name, code, category, brand, unit, selling_price)
   on public.products to authenticated;
 
 grant select, insert, update, delete on public.product_costs to authenticated;
@@ -712,7 +730,7 @@ revoke all on function public.ensure_product_category() from public, anon, authe
 create or replace function public.create_product(
   p_name text, p_code text, p_category text, p_brand text, p_unit text,
   p_selling_price numeric, p_opening_stock numeric, p_opening_cost numeric,
-  p_low_stock_qty numeric, p_request_id uuid default null
+  p_low_stock_qty numeric default null, p_request_id uuid default null
 ) returns uuid
 language plpgsql security definer set search_path = ''
 as $$
@@ -724,8 +742,7 @@ declare
   v_payload jsonb := jsonb_build_object(
     'name', p_name, 'code', p_code, 'category', p_category,
     'brand', p_brand, 'unit', p_unit, 'sellingPrice', p_selling_price,
-    'openingStock', p_opening_stock, 'openingCost', p_opening_cost,
-    'lowStockQty', p_low_stock_qty);
+    'openingStock', p_opening_stock, 'openingCost', p_opening_cost);
   v_existing jsonb;
 begin
   v_me := public.require_active();
@@ -737,10 +754,11 @@ begin
   if coalesce(p_selling_price, 0) <= 0 then
     raise exception 'Selling price must be more than 0';
   end if;
-  if coalesce(p_opening_stock, 0) < 0
-     or coalesce(p_low_stock_qty, 0) < 0 or v_cost < 0 then
-    raise exception 'Stock, cost and alert qty cannot be negative';
+  if coalesce(p_opening_stock, 0) < 0 or v_cost < 0 then
+    raise exception 'Stock and cost cannot be negative';
   end if;
+  -- p_low_stock_qty is accepted for old clients but ignored: the
+  -- shop-wide Settings threshold applies to every product.
   if trim(coalesce(p_code, '')) <> '' and exists (
     select 1 from public.products
     where lower(trim(code)) = lower(trim(p_code))
@@ -751,16 +769,16 @@ begin
   if v_me.role <> 'owner' then v_cost := 0; end if;
 
   insert into public.categories (name, created_by)
-  values (coalesce(nullif(trim(p_category), ''), 'General'), v_me.id)
+  values (coalesce(nullif(trim(p_category), ''), 'Asian paints'), v_me.id)
   on conflict do nothing;
 
   insert into public.products
     (name, code, category, brand, unit, selling_price, stock, low_stock_qty, created_by)
   values
-    (trim(p_name), coalesce(trim(p_code), ''), coalesce(nullif(trim(p_category), ''), 'General'),
+    (trim(p_name), coalesce(trim(p_code), ''), coalesce(nullif(trim(p_category), ''), 'Asian paints'),
      coalesce(trim(p_brand), ''), coalesce(nullif(trim(p_unit), ''), 'pcs'),
      coalesce(p_selling_price, 0), coalesce(p_opening_stock, 0),
-     coalesce(p_low_stock_qty, 0), v_me.id)
+     (select default_low_stock from public.shop_settings where id = 1), v_me.id)
   returning id into v_id;
 
   insert into public.product_costs (product_id, opening_stock, opening_cost, avg_cost)
@@ -795,7 +813,7 @@ begin
   select name into v_existing from public.categories
   where lower(name) = lower(v_name) limit 1;
   if v_existing is not null then return v_existing; end if;
-  insert into public.categories (name, created_by) values (v_name, v_me.id)
+  insert into public.categories (name, sort_order, created_by) values (v_name, (select coalesce(max(sort_order), 0) + 1 from public.categories), v_me.id)
   on conflict do nothing;
   select name into v_existing from public.categories
   where lower(name) = lower(v_name) limit 1;
@@ -2284,17 +2302,41 @@ begin
 end;
 $$;
 
-create or replace function public.delete_category(p_name text) returns void
+create or replace function public.delete_category(
+  p_name text, p_move_to text default null
+) returns void
 language plpgsql security definer set search_path = ''
 as $$
-declare v_used int;
+declare
+  v_used int;
+  v_target text := trim(coalesce(p_move_to, ''));
+  v_categories int;
 begin
   perform public.require_owner();
+  select count(*) into v_categories from public.categories;
+  if v_categories <= 1 then
+    raise exception 'Keep at least one category — products need a category.';
+  end if;
   select count(*) into v_used from public.products
   where lower(category) = lower(p_name);
   if v_used > 0 then
-    raise exception 'Cannot delete: % product(s) use this category. Move them to another category first.',
-      v_used;
+    if v_target = '' then
+      raise exception 'Cannot delete: % product(s) use this category. Choose another category to move them to.',
+        v_used;
+    end if;
+    if lower(v_target) = lower(p_name) then
+      raise exception 'Choose a different category to move the products to.';
+    end if;
+    if not exists (select 1 from public.categories
+                   where lower(name) = lower(v_target)) then
+      raise exception 'That category does not exist. Choose one from the list.';
+    end if;
+    -- Atomic: move every product (archived included), then delete.
+    update public.products
+    set category = (select name from public.categories
+                    where lower(name) = lower(v_target) limit 1),
+        updated_at = now()
+    where lower(category) = lower(p_name);
   end if;
   delete from public.categories where lower(name) = lower(p_name);
 end;
@@ -2437,10 +2479,10 @@ begin
       if coalesce((v_row->>'sellingPrice')::numeric, 0) <= 0 then
         raise exception 'Selling price must be more than 0';
       end if;
+      -- A legacy 'lowStockQty' in old sheets is ignored on purpose.
       if coalesce((v_row->>'openingStock')::numeric, 0) < 0
-         or coalesce((v_row->>'openingCost')::numeric, 0) < 0
-         or coalesce((v_row->>'lowStockQty')::numeric, 0) < 0 then
-        raise exception 'Stock / cost / alert qty cannot be negative';
+         or coalesce((v_row->>'openingCost')::numeric, 0) < 0 then
+        raise exception 'Stock / cost cannot be negative';
       end if;
       v_code := trim(coalesce(v_row->>'code', ''));
       if v_code <> '' and lower(v_code) = any (v_seen) then
@@ -2449,7 +2491,7 @@ begin
       if v_code <> '' then v_seen := v_seen || lower(v_code); end if;
 
       insert into public.categories (name, created_by)
-      values (coalesce(nullif(trim(v_row->>'category'), ''), 'General'), v_me.id)
+      values (coalesce(nullif(trim(v_row->>'category'), ''), 'Asian paints'), v_me.id)
       on conflict do nothing;
 
       v_existing := null;
@@ -2465,11 +2507,10 @@ begin
         v_delta := round(coalesce((v_row->>'openingStock')::numeric, 0) - v_existing.stock, 2);
         update public.products set
           name = trim(v_row->>'name'),
-          category = coalesce(nullif(trim(v_row->>'category'), ''), 'General'),
+          category = coalesce(nullif(trim(v_row->>'category'), ''), 'Asian paints'),
           brand = coalesce(trim(v_row->>'brand'), ''),
           unit = coalesce(nullif(trim(v_row->>'unit'), ''), 'pcs'),
           selling_price = (v_row->>'sellingPrice')::numeric,
-          low_stock_qty = coalesce((v_row->>'lowStockQty')::numeric, 10),
           stock = coalesce((v_row->>'openingStock')::numeric, 0),
           archived = false, updated_at = now()
         where id = v_existing.id;
@@ -2501,13 +2542,12 @@ begin
       else
         v_product_id := public.create_product(
           trim(v_row->>'name'), v_code,
-          coalesce(nullif(trim(v_row->>'category'), ''), 'General'),
+          coalesce(nullif(trim(v_row->>'category'), ''), 'Asian paints'),
           coalesce(trim(v_row->>'brand'), ''),
           coalesce(nullif(trim(v_row->>'unit'), ''), 'pcs'),
           (v_row->>'sellingPrice')::numeric,
           coalesce((v_row->>'openingStock')::numeric, 0),
-          coalesce((v_row->>'openingCost')::numeric, 0),
-          coalesce((v_row->>'lowStockQty')::numeric, 10)
+          coalesce((v_row->>'openingCost')::numeric, 0)
         );
         v_added := v_added + 1;
       end if;
@@ -2644,7 +2684,7 @@ begin
   from jsonb_array_elements(coalesce(p_state->'customers', '[]'::jsonb)) e;
 
   insert into public.categories (name, created_by)
-  select distinct coalesce(nullif(trim(e->>'category'), ''), 'General'), v_me.id
+  select distinct coalesce(nullif(trim(e->>'category'), ''), 'Asian paints'), v_me.id
   from jsonb_array_elements(p_state->'products') e
   on conflict do nothing;
   insert into public.categories (name, created_by)
@@ -2657,11 +2697,11 @@ begin
     (id, name, code, category, brand, unit, selling_price, stock,
      low_stock_qty, archived, created_by)
   select public.backup_uuid(e->>'id'), e->>'name',
-         coalesce(e->>'code', ''), coalesce(nullif(e->>'category', ''), 'General'),
+         coalesce(e->>'code', ''), coalesce(nullif(e->>'category', ''), 'Asian paints'),
          coalesce(e->>'brand', ''), coalesce(nullif(e->>'unit', ''), 'pcs'),
          coalesce((e->>'sellingPrice')::numeric, 0),
          greatest(coalesce((e->>'stock')::numeric, 0), 0),
-         coalesce((e->>'lowStockQty')::numeric, 0),
+         (select default_low_stock from public.shop_settings where id = 1),
          coalesce((e->>'archived')::boolean, false), v_me.id
   from jsonb_array_elements(p_state->'products') e;
 
@@ -2834,7 +2874,7 @@ revoke all on function public.update_purchase(uuid,text,text,date,text,jsonb,num
 revoke all on function public.update_party(text,uuid,text,text,text) from public, anon;
 revoke all on function public.delete_party(text,uuid) from public, anon;
 revoke all on function public.rename_category(text,text) from public, anon;
-revoke all on function public.delete_category(text) from public, anon;
+revoke all on function public.delete_category(text,text) from public, anon;
 revoke all on function public.update_payment(uuid,numeric,date,text) from public, anon;
 revoke all on function public.delete_payment(uuid) from public, anon;
 revoke all on function public.clear_all_data(text) from public, anon;
@@ -2862,7 +2902,7 @@ grant execute on function public.update_purchase(uuid,text,text,date,text,jsonb,
 grant execute on function public.update_party(text,uuid,text,text,text) to authenticated;
 grant execute on function public.delete_party(text,uuid) to authenticated;
 grant execute on function public.rename_category(text,text) to authenticated;
-grant execute on function public.delete_category(text) to authenticated;
+grant execute on function public.delete_category(text,text) to authenticated;
 grant execute on function public.update_payment(uuid,numeric,date,text) to authenticated;
 grant execute on function public.delete_payment(uuid) to authenticated;
 grant execute on function public.clear_all_data(text) to authenticated;

@@ -1,11 +1,10 @@
 // Secure backend data layer (Supabase Postgres + Auth + RLS).
 //
-// Two modes, decided ONLY by env vars at build time:
+// Secure backend only, decided by env vars at build time:
 //   * VITE_SUPABASE_URL + VITE_SUPABASE_ANON_KEY both set  -> backend mode
-//     (real login, shared multi-device data, no demo data, no demo hints)
-//   * neither set                                          -> local demo mode
-//   * only one set                                         -> config error
-//     (shown clearly; NEVER silently falls back to demo data)
+//     (real login, shared multi-device data)
+//   * either missing                                       -> setup screen
+// There is no demo login in the shipped app.
 //
 // The anon/publishable key is safe in the browser: every table has Row
 // Level Security, cost data is in owner-only tables, and stock/money
@@ -30,7 +29,7 @@ import {
   type User,
 } from './store';
 
-export type AppMode = 'demo' | 'backend' | 'misconfigured';
+export type AppMode = 'backend' | 'unconfigured' | 'misconfigured';
 
 export interface BackendConfig {
   mode: AppMode;
@@ -45,7 +44,7 @@ export function detectMode(env: {
   const url = (env.VITE_SUPABASE_URL || '').trim();
   const anonKey = (env.VITE_SUPABASE_ANON_KEY || '').trim();
   if (url && anonKey) return { mode: 'backend', url, anonKey };
-  if (!url && !anonKey) return { mode: 'demo', url: '', anonKey: '' };
+  if (!url && !anonKey) return { mode: 'unconfigured', url: '', anonKey: '' };
   return { mode: 'misconfigured', url, anonKey };
 }
 
@@ -54,7 +53,7 @@ export const backendConfig: BackendConfig = detectMode({
   VITE_SUPABASE_ANON_KEY: import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined,
 });
 
-/** Username -> synthetic email for Supabase Auth. Users only see username. */
+/** Internal account name -> synthetic email for Supabase Auth. Never shown; login is password-only. */
 export const USERNAME_DOMAIN = 'hardware-store.local';
 export function usernameToEmail(username: string): string {
   return `${username.trim().toLowerCase()}@${USERNAME_DOMAIN}`;
@@ -71,7 +70,7 @@ export function plainError(err: unknown): string {
     : String(err || '');
   const msg = raw.trim();
   if (!msg) return 'Something went wrong. Please try again.';
-  if (/invalid login credentials/i.test(msg)) return 'Wrong username or password. Please try again.';
+  if (/invalid login credentials/i.test(msg)) return 'Wrong password, try again';
   if (/email not confirmed/i.test(msg)) return 'This login is not activated yet. Ask the owner.';
   if (/failed to fetch|network|load failed|fetch failed/i.test(msg)) {
     return 'Connection lost while saving. Your entries are still on this screen — press Save again; the system will not create a duplicate for this same form.';
@@ -102,6 +101,105 @@ export function plainError(err: unknown): string {
   }
   // RPC raise-exception messages are already plain language.
   return msg.replace(/^.*?:\s*(?=Only |Cannot |Discount |Paid |Qty |Rate |Amount |No due|Supplier |Add at|Product |Stock |This login|Only the|Type |Enter |One of|Party |Choose |Invalid |Expense |Payment |Sale not|Purchase not|Some values|This file|.*is removed)/, '');
+}
+
+// ---------------------------------------------------------------------
+// Password-only login (client asked for no id/username field).
+// The login screen has ONE password field. Internally we try the owner
+// account first, then the employee account; whichever password matches
+// decides the role. That is why the owner and employee passwords MUST
+// be different (create-real-logins.sql refuses identical passwords).
+// This design supports exactly one owner + one employee login; more
+// employees later would need ids/usernames back on the login screen.
+// ---------------------------------------------------------------------
+export const PASSWORD_LOGIN_ACCOUNTS = ['owner', 'employee'] as const;
+
+export type LoginFailureKind =
+  | 'invalid'        // password does not match this account -> try next
+  | 'switched-off'   // password matched, but login is OFF / banned
+  | 'not-activated'  // password matched, account not confirmed
+  | 'network'        // no connection -> do not try the next account
+  | 'rate-limit'     // too many attempts
+  | 'setup'          // password matched, shop profile missing
+  | 'other';
+
+export function classifyLoginError(err: unknown): LoginFailureKind {
+  const msg = (err instanceof Error ? err.message
+    : typeof err === 'object' && err && 'message' in err
+      ? String((err as { message: unknown }).message)
+      : String(err || '')).trim();
+  if (/invalid login credentials|wrong password/i.test(msg)) return 'invalid';
+  if (/user is banned|banned|deactivated|switched off|login is off/i.test(msg)) return 'switched-off';
+  if (/email not confirmed|not activated/i.test(msg)) return 'not-activated';
+  if (/failed to fetch|network|load failed|fetch failed|networkerror/i.test(msg)) return 'network';
+  if (/rate limit|too many requests|over_request_rate_limit/i.test(msg)) return 'rate-limit';
+  if (/not set up for the shop system/i.test(msg)) return 'setup';
+  return 'other';
+}
+
+/**
+ * Try each account in order with the one typed password.
+ * `tryAccount` resolves with the logged-in user, or throws the raw
+ * auth/profile error. Only a plain wrong-password moves to the next
+ * account; every other failure stops immediately with a plain message
+ * that never reveals which account exists.
+ */
+export async function signInPasswordOnly<T>(
+  password: string,
+  tryAccount: (account: string, password: string) => Promise<T>,
+): Promise<T> {
+  for (let i = 0; i < PASSWORD_LOGIN_ACCOUNTS.length; i++) {
+    try {
+      return await tryAccount(PASSWORD_LOGIN_ACCOUNTS[i], password);
+    } catch (err) {
+      const kind = classifyLoginError(err);
+      if (kind === 'invalid') {
+        if (i < PASSWORD_LOGIN_ACCOUNTS.length - 1) continue;
+        throw new Error('Wrong password, try again');
+      }
+      if (kind === 'switched-off') throw new Error('Login is switched off. Ask the owner.');
+      if (kind === 'not-activated') throw new Error('This login is not activated yet. Ask the owner.');
+      if (kind === 'network') throw new Error('No connection. Check the internet and try again.');
+      if (kind === 'rate-limit') throw new Error('Too many tries. Wait a minute and try again.');
+      if (kind === 'setup') throw new Error('This login is not set up for the shop system. Ask the owner.');
+      throw new Error(plainError(err));
+    }
+  }
+  throw new Error('Wrong password, try again');
+}
+
+// ---------------------------------------------------------------------
+// Employee side is computer-only (client rule): employee password must
+// never open on a phone. Owner side works on phone + computer equally.
+// Phone detection: mobile user-agent, OR narrow viewport with a coarse
+// (touch) pointer, OR a touch screen whose smaller side is phone-sized
+// (catches phone browsers in "desktop site" mode and landscape phones).
+// Tablets (iPad / Android tablet) and desktops/laptops are allowed.
+// ---------------------------------------------------------------------
+export interface DeviceSignals {
+  userAgent: string;
+  viewportWidth: number;
+  coarsePointer: boolean;
+  screenWidth: number;
+  screenHeight: number;
+}
+
+export function isPhoneDevice(d: DeviceSignals): boolean {
+  const ua = d.userAgent || '';
+  if (/iPhone|iPod|Windows Phone|BlackBerry|Opera Mini|Opera Mobi/i.test(ua)) return true;
+  if (/Android/i.test(ua) && /Mobile/i.test(ua)) return true; // Android tablet has no "Mobile"
+  if (d.coarsePointer && d.viewportWidth > 0 && d.viewportWidth < 768) return true;
+  const smallerScreenSide = Math.min(d.screenWidth || 0, d.screenHeight || 0);
+  if (d.coarsePointer && smallerScreenSide > 0 && smallerScreenSide < 600) return true;
+  return false;
+}
+
+/** Employee + phone = blocked. Owner is never blocked by device. */
+export function employeeBlockedOnThisDevice(
+  role: string | null | undefined,
+  d: DeviceSignals,
+): boolean {
+  return role === 'employee' && isPhoneDevice(d);
 }
 
 const num = (v: unknown): number => {
@@ -190,6 +288,14 @@ export function rowsToState(rows: {
       }
     : base.settings;
 
+  // created_by_name in the database holds the internal username; show the
+  // person's display name on screen instead (no ids shown to the client).
+  const nameByUsername = new Map(rows.profiles.map((p) => [p.username, p.display_name || p.username]));
+  const creatorName = (r: Record<string, unknown>): string => {
+    const raw = str(r.created_by_name);
+    return nameByUsername.get(raw) || (raw === 'owner' ? 'Shop Owner' : raw === 'employee' ? 'Counter Staff' : raw);
+  };
+
   const party = (r: Record<string, unknown>): Party => ({
     id: str(r.id), name: str(r.name), phone: str(r.phone), address: str(r.address),
   });
@@ -197,14 +303,14 @@ export function rowsToState(rows: {
   return {
     version: 1,
     users: rows.profiles.map(profileToUser),
-    categories: rows.categories.map((c) => str(c.name)).filter(Boolean),
+    categories: [...rows.categories].sort((a, b) => (num(a.sort_order) || 999) - (num(b.sort_order) || 999)).map((c) => str(c.name)).filter(Boolean),
     products: rows.products.map((r) => {
       const cost = costByProduct.get(str(r.id));
       return {
         id: str(r.id),
         name: str(r.name),
         code: str(r.code),
-        category: str(r.category) || 'General',
+        category: str(r.category) || 'Asian paints',
         brand: str(r.brand),
         unit: str(r.unit) || 'pcs',
         sellingPrice: num(r.selling_price),
@@ -213,7 +319,6 @@ export function rowsToState(rows: {
         openingCost: cost ? num(cost.opening_cost) : 0,
         stock: num(r.stock),
         avgCost: cost ? num(cost.avg_cost) : 0,
-        lowStockQty: num(r.low_stock_qty),
         archived: !!r.archived,
       };
     }),
@@ -239,7 +344,7 @@ export function rowsToState(rows: {
       paid: num(r.paid),
       paymentMode: str(r.payment_mode) || 'Cash',
       status: r.status === 'void' ? 'void' : r.status === 'deleted' ? 'deleted' : 'active',
-      createdBy: str(r.created_by_name),
+      createdBy: creatorName(r),
       editedAt: r.edited_at ? dateOnly(r.edited_at) : null,
     })),
     sales: rows.sales.map((r) => ({
@@ -264,7 +369,7 @@ export function rowsToState(rows: {
       paid: num(r.paid),
       paymentMode: str(r.payment_mode) || 'Cash',
       status: r.status === 'void' ? 'void' : r.status === 'deleted' ? 'deleted' : 'active',
-      createdBy: str(r.created_by_name),
+      createdBy: creatorName(r),
       editedAt: r.edited_at ? dateOnly(r.edited_at) : null,
       estimateId: r.estimate_id ? str(r.estimate_id) : null,
     })),
@@ -293,7 +398,7 @@ export function rowsToState(rows: {
       convertedBillNo: r.converted_bill_no ? str(r.converted_bill_no) : null,
       conversionBasis: r.conversion_basis === 'current' ? 'current'
         : r.conversion_basis === 'estimate' ? 'estimate' : null,
-      createdBy: str(r.created_by_name),
+      createdBy: creatorName(r),
       editedAt: r.edited_at ? dateOnly(r.edited_at) : null,
     })),
     expenses: rows.expenses.map((r): Expense => ({
@@ -303,7 +408,7 @@ export function rowsToState(rows: {
       amount: num(r.amount),
       paymentMode: str(r.payment_mode) || 'Cash',
       note: str(r.note),
-      createdBy: str(r.created_by_name),
+      createdBy: creatorName(r),
     })),
     payments: rows.payments.map((r) => ({
       id: str(r.id),
@@ -345,7 +450,8 @@ export function newRequestId(): string {
 
 export interface BackendApi {
   client: SupabaseClient;
-  signIn(username: string, password: string): Promise<User>;
+  /** Password-only login: owner password -> owner, employee password -> employee. */
+  signIn(password: string): Promise<User>;
   signOut(): Promise<void>;
   currentUser(): Promise<User | null>;
   fetchState(user: User): Promise<State>;
@@ -355,7 +461,7 @@ export interface BackendApi {
   importProducts(rows: ImportRow[], mode: 'skip' | 'update'): Promise<ImportSummary>;
   updateProduct(id: string, patch: {
     name: string; code: string; category: string; brand: string; unit: string;
-    sellingPrice: number; lowStockQty: number;
+    sellingPrice: number;
   }): Promise<void>;
   archiveProduct(id: string): Promise<void>;
   adjustStock(productId: string, delta: number, reason: string): Promise<void>;
@@ -391,7 +497,7 @@ export interface BackendApi {
   updateParty(type: 'supplier' | 'customer', id: string, input: Omit<Party, 'id'>): Promise<void>;
   deleteParty(type: 'supplier' | 'customer', id: string): Promise<void>;
   renameCategory(oldName: string, newName: string): Promise<void>;
-  deleteCategory(name: string): Promise<void>;
+  deleteCategory(name: string, moveTo?: string): Promise<void>;
   updatePayment(id: string, patch: { amount: number; date: string; mode: string }): Promise<void>;
   deletePayment(id: string): Promise<void>;
   renameUser(userId: string, name: string): Promise<void>;
@@ -455,19 +561,23 @@ export function createBackend(config: BackendConfig): BackendApi {
   return {
     client,
 
-    async signIn(username, password) {
-      const { data, error } = await client.auth.signInWithPassword({
-        email: usernameToEmail(username),
-        password,
+    async signIn(password) {
+      return signInPasswordOnly(password, async (account, pw) => {
+        const { data, error } = await client.auth.signInWithPassword({
+          email: usernameToEmail(account),
+          password: pw,
+        });
+        // Throw the RAW auth error so signInPasswordOnly can tell a plain
+        // wrong password (try next account) from banned/network/etc.
+        if (error) throw new Error(error.message);
+        if (!data.user) throw new Error('Invalid login credentials');
+        try {
+          return await fetchProfile(data.user.id);
+        } catch (e) {
+          await client.auth.signOut().catch(() => undefined);
+          throw e;
+        }
       });
-      throwIf(error);
-      if (!data.user) throw new Error('Wrong username or password. Please try again.');
-      try {
-        return await fetchProfile(data.user.id);
-      } catch (e) {
-        await client.auth.signOut().catch(() => undefined);
-        throw e;
-      }
     },
 
     async signOut() {
@@ -499,7 +609,7 @@ export function createBackend(config: BackendConfig): BackendApi {
         payments, movements, movementRates,
       ] = await Promise.all([
         sel('profiles', ['created_at', 'id']),
-        sel('categories', ['name', 'id']),
+        sel('categories', ['sort_order', 'name', 'id']),
         sel('shop_settings', ['id']),
         sel('products', ['created_at', 'id']),
         // Cost tables are owner-only in the database; employees never ask.
@@ -563,7 +673,6 @@ export function createBackend(config: BackendConfig): BackendApi {
         p_selling_price: input.sellingPrice,
         p_opening_stock: input.openingStock,
         p_opening_cost: input.openingCost,
-        p_low_stock_qty: input.lowStockQty,
         p_request_id: requestId || null,
       });
       return String(id);
@@ -591,9 +700,9 @@ export function createBackend(config: BackendConfig): BackendApi {
         .from('products')
         .update({
           name: patch.name.trim(), code: patch.code.trim(),
-          category: patch.category.trim() || 'General',
+          category: patch.category.trim() || 'Asian paints',
           brand: patch.brand.trim(), unit: patch.unit.trim() || 'pcs',
-          selling_price: patch.sellingPrice, low_stock_qty: patch.lowStockQty,
+          selling_price: patch.sellingPrice,
         })
         .eq('id', id)
         .select('id');
@@ -721,8 +830,8 @@ export function createBackend(config: BackendConfig): BackendApi {
       await rpc('rename_category', { p_old_name: oldName, p_new_name: newName });
     },
 
-    async deleteCategory(name) {
-      await rpc('delete_category', { p_name: name });
+    async deleteCategory(name, moveTo) {
+      await rpc('delete_category', { p_name: name, p_move_to: moveTo || null });
     },
 
     async updatePayment(id, patch) {

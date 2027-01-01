@@ -10,38 +10,40 @@ One codebase works as both:
 - **PWA (mobile app)** — open the same link on a phone and “Add to Home
   Screen” / Install App. It gets an icon and opens full-screen.
 
-## Two modes — read this first
+## Secure backend only — real logins
 
-| Mode | When | Data |
-|---|---|---|
-| **Demo mode** | `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are **not** set | Seeded demo data stored on that device/browser only. For presentation/testing. |
-| **Secure backend mode** | **Both** variables are set in Vercel and the site is redeployed | Real Supabase Auth logins, shared multi-device data, no demo data, no demo login hints. |
+There is **no demo login** in the shipped app. It runs only against the
+secure Supabase backend:
 
-If only **one** variable is set, the app shows a clear setup-error screen.
-It never silently falls back to demo data. If the backend cannot be reached,
-saving fails plainly (“Not saved — check connection”) and the form entries
-stay on screen; nothing is marked saved until the server confirms.
+| Env vars in Vercel | Result |
+|---|---|
+| `VITE_SUPABASE_URL` **and** `VITE_SUPABASE_ANON_KEY` set, site redeployed | Real owner/employee logins, shared multi-device data |
+| Either one missing | Plain “Backend not configured” setup screen — no login, no sample data |
 
 **Go-live setup:** follow [`supabase/SETUP.md`](supabase/SETUP.md)
-click-by-click (create Supabase project → run
+click-by-click: create Supabase project → run
 `supabase/migrations/0001_secure_backend.sql` → disable public sign-ups →
-create owner → insert owner profile → deploy `manage-employee` Edge
-Function → set the two Vercel variables → redeploy → two-device checklist).
+run `supabase/create-real-logins.sql` (replace the two
+`CHANGE_ME_..._PASSWORD` placeholders first) → deploy `manage-employee`
+Edge Function → set the two Vercel variables (anon/publishable key only,
+never the service-role/secret key) → redeploy without build cache →
+two-device checklist.
 
-Demo data is wiped **last**: it exists only in demo mode, and real shop data
-starts empty in backend mode. Do not enter real data in demo mode.
+**Login is password only** — one password field, no id/username. The
+**owner password** opens the owner side; the **employee password** opens
+the employee side, so the two passwords **must be different** (the SQL
+script refuses identical passwords). **Employee side works on the shop
+computer only, never on a phone** — entering the employee password on a
+phone shows “Employee login works on the shop computer only.” Owner side
+works on computer and phone equally. This design supports one owner + one
+employee login; more employees later would need ids/usernames back.
+Owner changes either password and switches employee login on/off in
+**Users**. Never commit or share the filled-in login script.
 
-## Demo logins (demo mode only)
-
-| Role     | Username   | Password      |
-|----------|------------|---------------|
-| Owner    | `owner`    | `owner123`    |
-| Employee | `employee` | `employee123` |
-
-In backend mode there are no demo logins or hints. The owner login is created
-in Supabase during setup; employee logins are created by the owner in
-**Users**. Users type only a username + password (the app maps the username
-to a synthetic email internally for Supabase Auth).
+Product categories are RTC's exact 14, in this order: Asian paints,
+Birla opus, F cpvc, F upvc, K cpvc, K upvc, KING, ASTRAL, PIDILITE, LOCK,
+DEEP PAINTS, AQ, BIRLA, BRUSH. “+ Add new category” still works and new
+categories appear after these.
 
 ## Run locally
 
@@ -50,19 +52,17 @@ npm install
 npm run dev
 ```
 
-No environment variables = demo mode. To test backend mode locally, copy
-`.env.example` to `.env.local` and fill the two public values (never the
-service-role/secret key).
+Copy `.env.example` to `.env.local` and fill the two public values (never
+the service-role/secret key). Without them the app shows the setup screen.
 
 ## Deploy (Vercel + Supabase free tiers)
 
 1. Push this folder to GitHub and import it in Vercel
    (framework **Vite**, build `npm run build`, output `dist`).
-2. For demo/presentation only: deploy with no environment variables.
-3. For real use: complete [`supabase/SETUP.md`](supabase/SETUP.md), add
+2. Complete [`supabase/SETUP.md`](supabase/SETUP.md), add
    `VITE_SUPABASE_URL` + `VITE_SUPABASE_ANON_KEY` in
    **Vercel → Settings → Environment Variables**, then **Redeploy**.
-4. Open the URL on the shop PC and phones → **Add to Home Screen /
+3. Open the URL on the shop PC and phones → **Add to Home Screen /
    Install App**.
 
 ## Security model (plain words)
@@ -107,12 +107,16 @@ service-role/secret key).
 - **Products / Stock** — search by name or plain numeric code (exact code
   first), category + low-stock filters. Add/edit product with a category
   dropdown plus **“+ Add new category”** inline; owner can rename/delete
-  unused categories in **Manage Categories**. Product page shows purchase
+  categories in **Manage Categories** (each row shows its product count;
+  deleting a category products use asks where to move them first).
+  **Low stock is one shop-wide rule** — Settings → **Low stock alert qty**
+  (default 10): every product warns when stock is at that qty or below.
+  Add/Edit Product has no per-product alert field. Product page shows purchase
   history, sales history, stock movements, average/last purchase price
   (owner), stock adjustment and archive (owner).
 - **Product CSV import (owner)** — **Products → Import Products (CSV)**:
   download the template, upload name/code/category/brand/unit/selling
-  price/opening stock/opening cost/low-stock alert, preview row errors and
+  price/opening stock/opening cost, preview row errors and
   duplicates, choose **Skip existing** or **Update existing**, then import
   with a result summary. This is how the numbered catalogue gets in.
 - **Purchases** — supplier identified by **mobile number (required)**; name
@@ -160,21 +164,23 @@ service-role/secret key).
   stock value, 7-day chart, top products, category sales, **Day Closing**
   (collection split, net cash movement, copyable summary), CSV downloads
   and print.
-- **Users (owner only)** — add employee logins, edit display name, reset
-  passwords, change own password, and the **Login ON/OFF** toggle.
+- **Users (owner only)** — change owner password, change employee
+  password, edit display names, and the employee **Login ON/OFF** toggle.
+  Login itself is password only (see above); employee side is
+  computer-only, never on a phone.
 - **Settings (owner only)** — shop name (default **RTC Hardware**), phone,
-  address, GSTIN, invoice prefix, default low-stock qty, bill print size,
+  address, GSTIN, invoice prefix, low-stock alert qty (shop-wide,
+  default 10), bill print size,
   backup download/restore, and guarded clear-all.
 
 ### Owner vs Employee
 
 Employees can make invoices, estimates and purchases, add/view expenses,
 create categories while adding products, and see stock quantities and
-selling prices. Employees cannot see cost/average price, stock value,
+selling prices and purchase rates. Employees cannot see average cost price, stock value,
 profit, reports, users or settings, and cannot delete anything or edit
-bills/parties/categories/payments. In backend mode this is enforced by the
-database as described above; in demo mode it is view separation on one
-device.
+bills/parties/categories/payments. This is enforced by the database as
+described above.
 
 ## How average price and profit are calculated (plain words)
 
@@ -190,9 +196,7 @@ device.
 
 ## Data, backup and honest limits
 
-- **Demo mode** data is per-device (localStorage); owner PC and employee
-  phone do not sync, and clearing browser data erases that copy.
-- **Backend mode** data is shared live across devices (realtime updates +
+- Shop data is shared live across devices (realtime updates +
   refetch on focus/after saves). Saving needs internet; offline queueing is
   intentionally out of scope.
 - Download a backup from **Settings** regularly and before major changes.
@@ -201,9 +205,9 @@ device.
   during setup (checklist in `supabase/SETUP.md`) — they cannot be proven
   from this repo alone.
 
-## 2-minute presentation walkthrough (demo mode)
+## 2-minute walkthrough (real logins, after setup)
 
-1. Login as **owner** → Home: “Today’s sales — bills and profit after
+1. Type the **owner password** (only field on the login screen) → Home: “Today’s sales — bills and profit after
    expenses in one glance.” Point at *Needs your attention*: low stock,
    customers owe you, you owe suppliers.
 2. **Fast billing:** New Sale → type product code `101` + Enter, add another
@@ -220,15 +224,15 @@ device.
    catalogue and **Manage Categories**.
 6. **Reports:** Day Closing + Profit & Loss live here (not crowding the
    dashboard/home).
-7. Logout → login as **employee**: same billing and estimates, but no cost,
+7. Logout → on the shop computer, type the **employee password**: same billing and estimates, but no cost,
    profit, reports, users or settings. Then owner **Users → Login OFF**
    shows how access is cut off anywhere.
 
 ## Tech
 
 Vite + React + TypeScript, custom CSS, installable PWA, and
-`@supabase/supabase-js` for backend mode. Pure business logic lives in
-`src/store.ts` (demo mode mirrors the server rules), the Supabase data layer
+`@supabase/supabase-js`. Pure business logic lives in
+`src/store.ts` (business logic; mirrors the server rules), the Supabase data layer
 in `src/backend.ts`, UI in `src/App.tsx`, schema/RPCs in
 `supabase/migrations/0001_secure_backend.sql`, and employee-login management
 in `supabase/functions/manage-employee/index.ts`.

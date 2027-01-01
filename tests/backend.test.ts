@@ -15,7 +15,7 @@ const baseRows = () => ({
       role: 'owner' as const, active: true,
     },
   ],
-  categories: [{ name: 'Paint' }, { name: 'Tools' }],
+  categories: [{ name: 'BRUSH', sort_order: 14 }, { name: 'Asian paints', sort_order: 1 }, { name: 'F cpvc', sort_order: 3 }],
   settings: {
     shop_name: 'RTC Hardware', phone: '98765 43210', address: 'Main Market',
     gstin: '', invoice_prefix: 'INV-', default_low_stock: 10,
@@ -81,19 +81,19 @@ const baseRows = () => ({
 });
 
 describe('backend mode selection', () => {
-  it('both env vars = backend, neither = demo, one = misconfigured', () => {
+  it('both env vars = backend, neither = unconfigured (no demo login), one = misconfigured', () => {
     expect(detectMode({
       VITE_SUPABASE_URL: 'https://x.supabase.co',
       VITE_SUPABASE_ANON_KEY: 'anon',
     }).mode).toBe('backend');
-    expect(detectMode({}).mode).toBe('demo');
+    expect(detectMode({}).mode).toBe('unconfigured');
     expect(detectMode({ VITE_SUPABASE_URL: 'https://x.supabase.co' }).mode)
       .toBe('misconfigured');
     expect(detectMode({ VITE_SUPABASE_ANON_KEY: 'anon' }).mode)
       .toBe('misconfigured');
     expect(detectMode({
       VITE_SUPABASE_URL: '  ', VITE_SUPABASE_ANON_KEY: '',
-    }).mode).toBe('demo');
+    }).mode).toBe('unconfigured');
   });
 
   it('username mapping and validation', () => {
@@ -110,7 +110,7 @@ describe('backend mode selection', () => {
 describe('plain error mapping', () => {
   it('maps auth/network/permission/setup errors to plain language', () => {
     expect(plainError(new Error('Invalid login credentials')))
-      .toMatch(/Wrong username or password/);
+      .toMatch(/Wrong password, try again/);
     expect(plainError(new Error('Failed to fetch')))
       .toMatch(/Connection lost while saving/);
     expect(plainError(new Error('new row violates row-level security policy')))
@@ -134,7 +134,7 @@ describe('rowsToState mapping', () => {
     const state = rowsToState(baseRows());
     expect(state.settings.shopName).toBe('RTC Hardware');
     expect(state.settings.nextEstimateSeq).toBe(4);
-    expect(state.categories).toEqual(['Paint', 'Tools']);
+    expect(state.categories).toEqual(['Asian paints', 'F cpvc', 'BRUSH']);
     expect(state.products[0].code).toBe('101');
     expect(state.products[0].avgCost).toBe(0);
     expect(state.products[0].openingCost).toBe(0);

@@ -5,6 +5,11 @@
 
 export type Role = 'owner' | 'employee';
 
+export const RTC_CATEGORIES = [
+  'Asian paints', 'Birla opus', 'F cpvc', 'F upvc', 'K cpvc', 'K upvc',
+  'KING', 'ASTRAL', 'PIDILITE', 'LOCK', 'DEEP PAINTS', 'AQ', 'BIRLA', 'BRUSH',
+] as const;
+
 export interface User {
   id: string;
   name: string;
@@ -26,7 +31,6 @@ export interface Product {
   openingCost: number;
   stock: number;
   avgCost: number; // weighted average purchase price
-  lowStockQty: number;
   archived: boolean;
 }
 
@@ -157,6 +161,27 @@ export interface Movement {
 
 export type ReceiptSize = 'a4' | '80mm' | '58mm';
 
+/** One shop-wide low-stock threshold (Settings, owner only). Default 10.
+ *  A product is low when stock <= threshold (boundary included, as before).
+ *  There is no per-product alert qty any more. */
+export const DEFAULT_LOW_STOCK_THRESHOLD = 10;
+
+export function lowStockThreshold(state: State): number {
+  const v = state?.settings?.defaultLowStock;
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : DEFAULT_LOW_STOCK_THRESHOLD;
+}
+
+export function isLowStock(product: Pick<Product, 'stock' | 'archived'>, threshold: number): boolean {
+  return !product.archived && product.stock <= threshold;
+}
+
+export function lowStockProducts(state: State): Product[] {
+  const threshold = lowStockThreshold(state);
+  return state.products
+    .filter((p) => isLowStock(p, threshold))
+    .sort((a, b) => a.stock - b.stock || a.name.localeCompare(b.name));
+}
+
 export interface Settings {
   shopName: string;
   phone: string;
@@ -204,7 +229,7 @@ export function uid(prefix = 'id'): string {
 
 export const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
-/** Demo-grade password hash (cyrb53, salted). Not a substitute for server auth. */
+/** Legacy local hash helper for user-management logic tests. Real logins use Supabase Auth. */
 export function hashPassword(password: string): string {
   const str = `hs-salt::${password}`;
   let h1 = 0xdeadbeef;
@@ -430,16 +455,24 @@ export interface ProductInput {
   sellingPrice: number;
   openingStock: number;
   openingCost: number;
-  lowStockQty: number;
 }
 
 export function allCategories(state: State): string[] {
-  const seen = new Map<string, string>();
+  const present = new Map<string, string>();
   for (const c of [...(state.categories || []), ...state.products.map((x) => x.category)]) {
     const name = (c || '').trim();
-    if (name && !seen.has(name.toLowerCase())) seen.set(name.toLowerCase(), name);
+    if (name && !present.has(name.toLowerCase())) present.set(name.toLowerCase(), name);
   }
-  return [...seen.values()].sort((a, b) => a.localeCompare(b));
+  const ordered: string[] = [];
+  // RTC's 14 categories always keep Mustafa's exact order/spelling first;
+  // any category added later follows in the order it was added.
+  for (const c of RTC_CATEGORIES) {
+    if (present.has(c.toLowerCase())) ordered.push(c);
+  }
+  for (const name of present.values()) {
+    if (!ordered.some((c) => c.toLowerCase() === name.toLowerCase())) ordered.push(name);
+  }
+  return ordered;
 }
 
 export function addCategory(state: State, name: string): State {
@@ -451,7 +484,6 @@ export function addCategory(state: State, name: string): State {
   s.categories = allCategories(s);
   if (!s.categories.some((c) => c.toLowerCase() === clean.toLowerCase())) {
     s.categories.push(clean);
-    s.categories.sort((a, b) => a.localeCompare(b));
   }
   return s;
 }
@@ -464,13 +496,12 @@ export function addProduct(state: State, input: ProductInput): State {
   const clean: ProductInput = {
     name,
     code,
-    category: String(input.category || '').trim() || 'General',
+    category: String(input.category || '').trim() || 'Asian paints',
     brand: String(input.brand || '').trim(),
     unit: String(input.unit || '').trim() || 'pcs',
     sellingPrice: assertPositive(input.sellingPrice, 'Selling price'),
     openingStock: assertNonNegative(input.openingStock, 'Opening stock'),
     openingCost: assertNonNegative(input.openingCost, 'Opening cost'),
-    lowStockQty: assertNonNegative(input.lowStockQty, 'Low stock alert qty'),
   };
   let s = clone(state);
   s = addCategory(s, clean.category);
@@ -513,15 +544,15 @@ export function updateProduct(
     clean.code = String(clean.code || '').trim();
     assertUniqueProductCode(state, clean.code, id);
   }
-  if (clean.category !== undefined) clean.category = String(clean.category || '').trim() || 'General';
+  if (clean.category !== undefined) clean.category = String(clean.category || '').trim() || 'Asian paints';
   if (clean.brand !== undefined) clean.brand = String(clean.brand || '').trim();
   if (clean.unit !== undefined) clean.unit = String(clean.unit || '').trim() || 'pcs';
   if (clean.sellingPrice !== undefined) {
     clean.sellingPrice = assertPositive(clean.sellingPrice, 'Selling price');
   }
-  if (clean.lowStockQty !== undefined) {
-    clean.lowStockQty = assertNonNegative(clean.lowStockQty, 'Low stock alert qty');
-  }
+  // Legacy per-product alert values (old backups/clients) are dropped:
+  // the shop-wide Settings threshold is the only low-stock rule now.
+  delete (clean as unknown as Record<string, unknown>).lowStockQty;
   if (opts.allowStockFields) {
     if (clean.stock !== undefined) clean.stock = assertNonNegative(clean.stock, 'Stock');
     if (clean.openingStock !== undefined) {
@@ -1084,8 +1115,8 @@ export function lastPurchaseRate(state: State, productId: string): number | null
 
 function baseUsers(): User[] {
   return [
-    { id: 'user-owner', name: 'Shop Owner', username: 'owner', passwordHash: hashPassword('owner123'), role: 'owner', active: true },
-    { id: 'user-employee', name: 'Counter Staff', username: 'employee', passwordHash: hashPassword('employee123'), role: 'employee', active: true },
+    { id: 'user-owner', name: 'Shop Owner', username: 'owner', passwordHash: '', role: 'owner', active: true },
+    { id: 'user-employee', name: 'Counter Staff', username: 'employee', passwordHash: '', role: 'employee', active: true },
   ];
 }
 
@@ -1110,7 +1141,7 @@ export function emptyState(): State {
   return {
     version: 1,
     users: baseUsers(),
-    categories: [],
+    categories: [...RTC_CATEGORIES],
     products: [],
     suppliers: [],
     customers: [],
@@ -1133,20 +1164,20 @@ export function seedState(): State {
   let s = emptyState();
 
   const defs: (ProductInput & { key: string })[] = [
-    { key: 'cement', name: 'Cement 50kg Bag', code: '101', category: 'Cement & Sand', brand: 'UltraTech', unit: 'bag', sellingPrice: 420, openingStock: 40, openingCost: 350, lowStockQty: 30 },
-    { key: 'tmt', name: 'TMT Steel Rod 12mm', code: '102', category: 'Steel', brand: 'Tata Tiscon', unit: 'kg', sellingPrice: 78, openingStock: 500, openingCost: 64, lowStockQty: 200 },
-    { key: 'paint', name: 'Wall Paint 10L', code: '103', category: 'Paint', brand: 'Asian Paints', unit: 'pcs', sellingPrice: 2650, openingStock: 12, openingCost: 2100, lowStockQty: 6 },
-    { key: 'pvc', name: 'PVC Pipe 1 inch (3m)', code: '104', category: 'Plumbing', brand: 'Supreme', unit: 'pcs', sellingPrice: 340, openingStock: 60, openingCost: 255, lowStockQty: 20 },
-    { key: 'drill', name: 'Drill Machine 13mm', code: '105', category: 'Tools', brand: 'Bosch', unit: 'pcs', sellingPrice: 3450, openingStock: 6, openingCost: 2750, lowStockQty: 6 },
-    { key: 'screws', name: 'Screws Box (100 pcs)', code: '106', category: 'Fittings', brand: 'Generic', unit: 'box', sellingPrice: 180, openingStock: 80, openingCost: 110, lowStockQty: 25 },
-    { key: 'ply', name: 'Plywood Sheet 8x4 ft', code: '107', category: 'Wood', brand: 'Century', unit: 'pcs', sellingPrice: 2850, openingStock: 15, openingCost: 2300, lowStockQty: 8 },
-    { key: 'tap', name: 'Tap / Faucet', code: '108', category: 'Plumbing', brand: 'Jaquar', unit: 'pcs', sellingPrice: 850, openingStock: 25, openingCost: 590, lowStockQty: 10 },
-    { key: 'wire', name: 'Copper Wire Coil 90m', code: '109', category: 'Electrical', brand: 'Polycab', unit: 'pcs', sellingPrice: 1850, openingStock: 18, openingCost: 1420, lowStockQty: 8 },
-    { key: 'hammer', name: 'Claw Hammer', code: '110', category: 'Tools', brand: 'Taparia', unit: 'pcs', sellingPrice: 420, openingStock: 20, openingCost: 290, lowStockQty: 8 },
-    { key: 'tiles', name: 'Floor Tiles Box', code: '111', category: 'Tiles', brand: 'Kajaria', unit: 'box', sellingPrice: 950, openingStock: 45, openingCost: 720, lowStockQty: 15 },
-    { key: 'putty', name: 'Wall Putty 20kg', code: '112', category: 'Paint', brand: 'Birla', unit: 'bag', sellingPrice: 780, openingStock: 30, openingCost: 610, lowStockQty: 12 },
-    { key: 'valve', name: 'Angle Valve', code: '113', category: 'Plumbing', brand: 'Jaquar', unit: 'pcs', sellingPrice: 380, openingStock: 35, openingCost: 250, lowStockQty: 12 },
-    { key: 'bulb', name: 'LED Bulb 9W', code: '114', category: 'Electrical', brand: 'Philips', unit: 'pcs', sellingPrice: 140, openingStock: 120, openingCost: 85, lowStockQty: 40 },
+    { key: 'cement', name: 'Cement 50kg Bag', code: '101', category: 'BIRLA', brand: 'UltraTech', unit: 'bag', sellingPrice: 420, openingStock: 40, openingCost: 350 },
+    { key: 'tmt', name: 'TMT Steel Rod 12mm', code: '102', category: 'KING', brand: 'Tata Tiscon', unit: 'kg', sellingPrice: 78, openingStock: 500, openingCost: 64 },
+    { key: 'paint', name: 'Wall Paint 10L', code: '103', category: 'Asian paints', brand: 'Asian Paints', unit: 'pcs', sellingPrice: 2650, openingStock: 12, openingCost: 2100 },
+    { key: 'pvc', name: 'PVC Pipe 1 inch (3m)', code: '104', category: 'F upvc', brand: 'Supreme', unit: 'pcs', sellingPrice: 340, openingStock: 60, openingCost: 255 },
+    { key: 'drill', name: 'Drill Machine 13mm', code: '105', category: 'KING', brand: 'Bosch', unit: 'pcs', sellingPrice: 3450, openingStock: 6, openingCost: 2750 },
+    { key: 'screws', name: 'Screws Box (100 pcs)', code: '106', category: 'LOCK', brand: 'Generic', unit: 'box', sellingPrice: 180, openingStock: 80, openingCost: 110 },
+    { key: 'ply', name: 'Plywood Sheet 8x4 ft', code: '107', category: 'BIRLA', brand: 'Century', unit: 'pcs', sellingPrice: 2850, openingStock: 15, openingCost: 2300 },
+    { key: 'tap', name: 'Tap / Faucet', code: '108', category: 'ASTRAL', brand: 'Jaquar', unit: 'pcs', sellingPrice: 850, openingStock: 25, openingCost: 590 },
+    { key: 'wire', name: 'Copper Wire Coil 90m', code: '109', category: 'AQ', brand: 'Polycab', unit: 'pcs', sellingPrice: 1850, openingStock: 18, openingCost: 1420 },
+    { key: 'hammer', name: 'Claw Hammer', code: '110', category: 'KING', brand: 'Taparia', unit: 'pcs', sellingPrice: 420, openingStock: 20, openingCost: 290 },
+    { key: 'tiles', name: 'Floor Tiles Box', code: '111', category: 'BIRLA', brand: 'Kajaria', unit: 'box', sellingPrice: 950, openingStock: 45, openingCost: 720 },
+    { key: 'putty', name: 'Wall Putty 20kg', code: '112', category: 'Birla opus', brand: 'Birla', unit: 'bag', sellingPrice: 780, openingStock: 30, openingCost: 610 },
+    { key: 'valve', name: 'Angle Valve', code: '113', category: 'ASTRAL', brand: 'Jaquar', unit: 'pcs', sellingPrice: 380, openingStock: 35, openingCost: 250 },
+    { key: 'bulb', name: 'LED Bulb 9W', code: '114', category: 'AQ', brand: 'Philips', unit: 'pcs', sellingPrice: 140, openingStock: 120, openingCost: 85 },
   ];
   for (const d of defs) {
     const { key, ...input } = d;
@@ -1315,9 +1346,10 @@ export function discountAmount(subtotal: number, value: number, mode: 'rs' | 'pc
   return round2(Math.min(amt, subtotal));
 }
 
-/** Qty to order so stock comes back to about double the alert level. */
-export function suggestedReorderQty(product: Product): number {
-  const target = Math.max(product.lowStockQty * 2, product.lowStockQty + 1);
+/** Qty to order so stock comes back to about double the shop threshold. */
+export function suggestedReorderQty(product: Product, threshold: number = DEFAULT_LOW_STOCK_THRESHOLD): number {
+  const t = Number.isFinite(threshold) ? Math.max(0, threshold) : DEFAULT_LOW_STOCK_THRESHOLD;
+  const target = Math.max(t * 2, t + 1);
   return Math.max(Math.ceil(target - product.stock), 1);
 }
 
@@ -1406,13 +1438,12 @@ export function dueReminderText(state: State, partyName: string, due: number): s
 }
 
 export function reorderListText(state: State): string {
-  const low = state.products
-    .filter((p) => !p.archived && p.stock <= p.lowStockQty)
-    .sort((a, b) => a.stock - a.lowStockQty - (b.stock - b.lowStockQty));
+  const threshold = lowStockThreshold(state);
+  const low = lowStockProducts(state);
   const lines = [`*Reorder list — ${state.settings.shopName}*`, fmtDate(todayStr()), '--------------------------'];
   if (low.length === 0) lines.push('All products are well stocked.');
   for (const p of low) {
-    lines.push(`${p.name}${p.code ? ` (${p.code})` : ''} — stock ${p.stock} ${p.unit}, order ${suggestedReorderQty(p)} ${p.unit}`);
+    lines.push(`${p.name}${p.code ? ` (${p.code})` : ''} — stock ${p.stock} ${p.unit}, order ${suggestedReorderQty(p, threshold)} ${p.unit}`);
   }
   return lines.join('\n');
 }
@@ -1520,7 +1551,7 @@ export function homeSummary(state: State, date: string, isOwner: boolean): HomeS
     salesToday: round2(sales.reduce((a, x) => a + x.total, 0)),
     billsToday: sales.length,
     netProfitToday: isOwner ? profitLoss(state, date, date).netProfit : null,
-    lowStockCount: state.products.filter((x) => !x.archived && x.stock <= x.lowStockQty).length,
+    lowStockCount: lowStockProducts(state).length,
     receivable: isOwner ? totalDue(state, state.sales) : null,
     payable: isOwner ? totalDue(state, state.purchases) : null,
   };
@@ -1586,22 +1617,17 @@ export function recentActivity(
 export interface SetupStep { key: string; label: string; done: boolean; view: string }
 
 export function setupChecklist(state: State): SetupStep[] {
-  const owner = state.users.find((u) => u.role === 'owner');
-  return [
+    return [
     {
       key: 'shop', label: 'Set your shop name & phone', view: 'settings',
       done: !!state.settings.shopName.trim() && !!state.settings.phone.trim(),
-    },
-    {
-      key: 'password', label: 'Change the owner password', view: 'users',
-      done: !!owner && owner.passwordHash !== hashPassword('owner123'),
     },
     { key: 'product', label: 'Add your first product', view: 'products', done: state.products.some((p) => !p.archived) },
     { key: 'purchase', label: 'Enter your first purchase', view: 'purchase-new', done: state.purchases.some((p) => p.status === 'active') },
     { key: 'sale', label: 'Make your first sale bill', view: 'sale-new', done: state.sales.some((s) => s.status === 'active') },
     {
       key: 'employee', label: 'Add an employee login', view: 'users',
-      done: state.users.some((u) => u.role === 'employee' && u.username !== 'employee'),
+      done: state.users.some((u) => u.role === 'employee'),
     },
   ];
 }
@@ -1655,7 +1681,10 @@ export function normalizeState(parsed: State): State {
   if (!s.settings.invoicePrefix.trim()) s.settings.invoicePrefix = 'INV-';
   s.settings.defaultLowStock = finiteNumber(s.settings.defaultLowStock)
     ? Math.max(0, round2(s.settings.defaultLowStock))
-    : 10;
+    : DEFAULT_LOW_STOCK_THRESHOLD;
+  // Old backups carry a per-product alert qty: ignore/drop it so the
+  // shop-wide Settings threshold above is the only rule after restore.
+  for (const p of s.products) delete (p as unknown as Record<string, unknown>).lowStockQty;
 
   // Never reuse a bill/estimate number after restoring an older backup.
   const seqFrom = (numbers: string[], prefix: string) => numbers.reduce((max, value) => {
@@ -2220,17 +2249,39 @@ export function renameCategory(state: State, oldName: string, newName: string): 
   return s;
 }
 
-export function deleteCategory(state: State, name: string): State {
+/**
+ * Delete a category. If products use it, moveTo is required: every product
+ * (including archived, so history stays consistent) moves to that category
+ * first, then the category is removed — never silently orphaned.
+ */
+export function deleteCategory(state: State, name: string, moveTo?: string): State {
   const s = clone(state);
+  const categories = allCategories(s);
+  if (categories.length <= 1) {
+    throw new Error('Keep at least one category — products need a category.');
+  }
   const usedBy = s.products.filter(
     (x) => x.category.toLowerCase() === name.toLowerCase(),
   ).length;
+  const target = (moveTo || '').trim();
   if (usedBy > 0) {
-    throw new Error(
-      `Cannot delete: ${usedBy} product${usedBy === 1 ? '' : 's'} use this category. Move them to another category first.`,
-    );
+    if (!target) {
+      throw new Error(
+        `Cannot delete: ${usedBy} product${usedBy === 1 ? '' : 's'} use this category. Choose another category to move them to.`,
+      );
+    }
+    if (target.toLowerCase() === name.toLowerCase()) {
+      throw new Error('Choose a different category to move the products to.');
+    }
+    const existing = categories.find((c) => c.toLowerCase() === target.toLowerCase());
+    if (!existing) throw new Error('That category does not exist. Choose one from the list.');
+    for (const product of s.products) {
+      if (product.category.toLowerCase() === name.toLowerCase()) {
+        product.category = existing;
+      }
+    }
   }
-  s.categories = allCategories(s).filter(
+  s.categories = categories.filter(
     (c) => c.toLowerCase() !== name.toLowerCase(),
   );
   return s;
@@ -2326,14 +2377,13 @@ export interface ImportRow {
   sellingPrice: number;
   openingStock: number;
   openingCost: number;
-  lowStockQty: number;
   error?: string;
 }
 
 export const IMPORT_TEMPLATE =
-  'name,code,category,brand,unit,selling price,opening stock,opening cost,low stock alert\n' +
-  'Cement 50kg Bag,101,Cement & Sand,UltraTech,bag,420,100,350,30\n' +
-  'PVC Pipe 1 inch,104,Plumbing,Supreme,pcs,340,60,255,20\n';
+  'name,code,category,brand,unit,selling price,opening stock,opening cost\n' +
+  'Wall Paint 10L,101,Asian paints,Asian Paints,pcs,2650,12,2100\n' +
+  'CPVC Pipe 1 inch,104,F cpvc,Supreme,pcs,340,60,255\n';
 
 /** Proper CSV rows: quoted commas, doubled quotes, CRLF and quoted newlines. */
 function parseCsvRows(text: string): { cells: string[]; rowNumber: number }[] {
@@ -2383,6 +2433,8 @@ const HEADER_ALIASES: Record<string, string> = {
   'selling price': 'sellingPrice', 'sale price': 'sellingPrice', price: 'sellingPrice', mrp: 'sellingPrice',
   'opening stock': 'openingStock', stock: 'openingStock', qty: 'openingStock', quantity: 'openingStock',
   'opening cost': 'openingCost', 'cost price': 'openingCost', 'purchase price': 'openingCost', cost: 'openingCost',
+  // Legacy column in old sheets: recognised so the file still imports,
+  // value ignored (shop-wide Settings threshold applies to every product).
   'low stock alert': 'lowStockQty', 'low stock': 'lowStockQty', 'alert qty': 'lowStockQty',
 };
 
@@ -2421,25 +2473,24 @@ export function parseProductCsv(text: string): ImportRow[] {
       rowNumber,
       name: col(cells, 'name', 0).trim(),
       code: col(cells, 'code', 1).trim(),
-      category: col(cells, 'category', 2).trim() || 'General',
+      category: col(cells, 'category', 2).trim() || 'Asian paints',
       brand: col(cells, 'brand', 3).trim(),
       unit: UNIT_ALIASES[rawUnit.toLowerCase()] || rawUnit || 'pcs',
       sellingPrice: toNum(col(cells, 'sellingPrice', 5)),
       openingStock: toNum(col(cells, 'openingStock', 6) || '0'),
       openingCost: toNum(col(cells, 'openingCost', 7) || '0'),
-      lowStockQty: toNum(col(cells, 'lowStockQty', 8) || '10'),
     };
     const extraCells = hasHeader
       ? cells.slice(headers.length).some((c) => c.trim())
-      : cells.length > 9 && cells.slice(9).some((c) => c.trim());
+      : cells.length > 9 && cells.slice(9).some((c) => c.trim()); // 9th col = legacy alert, ignored
     if (hasHeader && !headers.includes('sellingPrice')) {
       row.error = 'Selling price column is missing from the file header';
     } else if (extraCells) {
       row.error = 'Extra columns in this row — check commas/quotes in the sheet';
     } else if (!row.name) row.error = 'Product name is missing';
     else if (!(row.sellingPrice > 0)) row.error = 'Selling price must be more than 0';
-    else if ([row.openingStock, row.openingCost, row.lowStockQty].some((n) => !(n >= 0))) {
-      row.error = 'Stock / cost / alert qty cannot be negative or blank text';
+    else if ([row.openingStock, row.openingCost].some((n) => !(n >= 0))) {
+      row.error = 'Stock / cost cannot be negative or blank text';
     }
     const codeKey = row.code.toLowerCase();
     if (!row.error && codeKey) {
@@ -2487,7 +2538,6 @@ export function importProducts(
       assertPositive(row.sellingPrice, 'Selling price');
       assertNonNegative(row.openingStock, 'Opening stock');
       assertNonNegative(row.openingCost, 'Opening cost');
-      assertNonNegative(row.lowStockQty, 'Low stock alert qty');
       if (!String(row.name || '').trim()) throw new Error('Product name is missing');
 
       const codeKey = String(row.code || '').trim().toLowerCase();
@@ -2510,7 +2560,7 @@ export function importProducts(
         const delta = round2(row.openingStock - existing.stock);
         s = updateProduct(s, existing.id, {
           name: row.name, category: row.category, brand: row.brand, unit: row.unit,
-          sellingPrice: row.sellingPrice, lowStockQty: row.lowStockQty,
+          sellingPrice: row.sellingPrice,
           avgCost: row.openingCost > 0 ? row.openingCost : existing.avgCost,
           stock: row.openingStock, archived: false,
         }, { allowStockFields: true });
@@ -2526,7 +2576,6 @@ export function importProducts(
         name: row.name, code: row.code, category: row.category, brand: row.brand,
         unit: row.unit, sellingPrice: row.sellingPrice,
         openingStock: row.openingStock, openingCost: row.openingCost,
-        lowStockQty: row.lowStockQty,
       });
       summary.added++;
     } catch (e) {

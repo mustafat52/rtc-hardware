@@ -28,7 +28,7 @@ function base(): State {
     s = addProduct(s, {
       name: `Product ${i}`, code: String(100 + i), category: i % 2 ? 'General' : 'Tools',
       brand: 'Brand', unit: i % 3 ? 'pcs' : 'kg', sellingPrice: 100 + i * 10,
-      openingStock: 50, openingCost: 60 + i, lowStockQty: 5,
+      openingStock: 50, openingCost: 60 + i,
     });
   }
   return s;
@@ -216,7 +216,7 @@ describe('random shop simulation', () => {
             const code = String(9000 + seed % 1000) + String(seq);
             s = addProduct(s, {
               name: `Extra ${seed}-${seq}`, code, category: 'Extra', brand: '',
-              unit: 'pcs', sellingPrice: 99, openingStock: 5, openingCost: 50, lowStockQty: 2,
+              unit: 'pcs', sellingPrice: 99, openingStock: 5, openingCost: 50,
             });
           } else if (op === 13 && activeProducts.length) {
             const p = pick(activeProducts);
@@ -380,11 +380,11 @@ describe('edge inputs and regression fixes', () => {
     expect(normalizePartyPhone('982001122')).toBe('');
     expect(() => addProduct(s, {
       name: 'Dup', code: ' 101 ', category: 'General', brand: '', unit: 'pcs',
-      sellingPrice: 10, openingStock: 0, openingCost: 0, lowStockQty: 0,
+      sellingPrice: 10, openingStock: 0, openingCost: 0,
     })).toThrow(/already used/);
     expect(() => addProduct(s, {
       name: 'Bad', code: '999', category: 'General', brand: '', unit: 'pcs',
-      sellingPrice: 0, openingStock: -1, openingCost: 0, lowStockQty: 0,
+      sellingPrice: 0, openingStock: -1, openingCost: 0,
     })).toThrow();
     expect(() => adjustStock(s, p.id, Number.NaN, 'x')).toThrow();
     expect(() => addSale(s, {
@@ -429,7 +429,7 @@ describe('edge inputs and regression fixes', () => {
     s = addCategory(s, 'Archived Only');
     s = addProduct(s, {
       name: 'Old', code: '555', category: 'Archived Only', brand: '', unit: 'pcs',
-      sellingPrice: 10, openingStock: 0, openingCost: 0, lowStockQty: 0,
+      sellingPrice: 10, openingStock: 0, openingCost: 0,
     });
     const old = s.products[s.products.length - 1];
     s = archiveProduct(s, old.id);
