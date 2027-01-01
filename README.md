@@ -76,11 +76,11 @@ the service-role/secret key). Without them the app shows the setup screen.
   COGS and profit cannot be reconstructed from employee-visible data.
   Purchase rates an employee entered remain visible in purchase history
   (existing behaviour); the average price stays owner-only.
-- Stock, average price, bill/estimate numbers, totals and dues are computed
+- Stock, average price, order/estimate numbers, totals and dues are computed
   by **server functions (RPCs)** in one transaction. The browser's totals
   are not trusted, overselling is rejected, and direct writes to bills,
   items, payments and movements are revoked.
-- Employees cannot delete/void anything, edit invoices/purchases/parties/
+- Employees cannot delete/void anything, edit orders/purchases/parties/
   categories/payments, adjust stock, or change settings/users. The server
   checks the role again on every such action.
 - **Users → Login ON/OFF:** switching an employee OFF deactivates their
@@ -97,12 +97,12 @@ the service-role/secret key). Without them the app shows the setup screen.
 
 - **Home (mobile/tablet)** — calm and glanceable: today’s sales as one big
   number, one plain sentence (bills + profit after expenses for owner;
-  bills only for employee), compact Sale / Purchase / Expense / Product
+  bills only for employee), compact Order / Purchase / Expense / Product
   actions, a short “Needs your attention” list, today’s activity, and
   **See full report** (owner). Detail lives one tap deeper.
 - **Dashboard (desktop)** — today’s sales/purchases/expenses, net profit
   with margin (owner), stock value, dues, low-stock list with one-tap
-  Purchase, 7-day sales chart, recent bills, quick actions and setup
+  Purchase, 7-day sales chart, recent orders, quick actions and setup
   checklist. **Day Closing is in Reports only**, not on the dashboard.
 - **Products / Stock** — search by name or plain numeric code (exact code
   first), category + low-stock filters. Add/edit product with a category
@@ -124,31 +124,32 @@ the service-role/secret key). Without them the app shows the setup screen.
   number creates the supplier on save. Saving increases stock and updates
   the weighted average purchase price. Owner can edit/delete a purchase
   (atomic stock + average recompute; delete is blocked if stock is sold).
-- **Sales / Invoices** — customer identified by **mobile number
-  (required)**; name optional; no anonymous bills. Fast entry by typing the
+- **Orders** — customer identified by **mobile number
+  (required)**; name optional; no anonymous orders. Fast entry by typing the
   plain numeric **product code + Enter**, or search by code/name. Discount
   ₹ or %, paid/due with Full/Half, payment-mode pills, sticky total on
-  mobile. Cannot sell more than stock. Bill numbers are automatic.
+  mobile. Cannot sell more than stock. Order numbers are automatic (`ORD-0001…`, prefix editable in Settings).
   **Tally-style Enter navigation everywhere:** Enter moves to the next
   field in every form (Shift+Enter goes back, Ctrl+Enter saves). Billing
   flows code → Qty → Rate → next item; Enter on an empty item jumps to
-  Discount. WhatsApp bill sharing uses the customer’s number; print A4 / 80mm / 58mm;
-  repeat bill; receive due payments. Owner can edit an invoice (same bill
+  Discount. WhatsApp order sharing uses the customer’s number; print A4 / 80mm / 58mm
+  (printed heading is just **RTC Hardware** with **ESTIMATE** below it,
+  for orders and estimates both); repeat order; receive due payments. Owner can edit an order (same order
   number, “Edited” marker, stock/cost/dues recalculated atomically) or
   delete it (stock restored, dues/profit removed, number never reused).
-- **Estimates** — **Invoice | Estimate** toggle on the sale form, same flow
+- **Estimates** — **Order | Estimate** toggle on the order form, same flow
   (phone required, code entry, discount) but an estimate deducts **no
   stock**, has **no paid/due**, and does not affect profit, dues, day
   closing or sales reports. Optional validity days (default 7), numbers
   `EST-0001…`, print/share clearly labelled **ESTIMATE**. The Estimates
   screen searches by phone/name/number, filters
-  Open/Converted/Expired/Cancelled, and shows age. **Convert to Invoice**
-  opens a prefilled invoice showing each line’s estimate rate vs today’s
+  Open/Converted/Expired/Cancelled, and shows age. **Convert to Order**
+  opens a prefilled order showing each line’s estimate rate vs today’s
   selling price (changed lines flagged, e.g. ₹420 → ₹450), totals on both
   bases, and a **Use estimate rates / Use current rates** choice (still
   editable per line). Saving deducts stock, marks the estimate Converted
-  with the invoice number, and double-conversion is blocked. Converted
-  estimates are kept so the invoice link stays intact.
+  with the order number, and double-conversion is blocked. Converted
+  estimates are kept so the order link stays intact.
 - **Expenses** — categories incl. your own, filters, edit; delete is
   owner-only.
 - **Customers & Suppliers** — keyed/searchable by mobile number,
@@ -169,13 +170,13 @@ the service-role/secret key). Without them the app shows the setup screen.
   Login itself is password only (see above); employee side is
   computer-only, never on a phone.
 - **Settings (owner only)** — shop name (default **RTC Hardware**), phone,
-  address, GSTIN, invoice prefix, low-stock alert qty (shop-wide,
+  address, GSTIN, order prefix, low-stock alert qty (shop-wide,
   default 10), bill print size,
   backup download/restore, and guarded clear-all.
 
 ### Owner vs Employee
 
-Employees can make invoices, estimates and purchases, add/view expenses,
+Employees can make orders, estimates and purchases, add/view expenses,
 create categories while adding products, and see stock quantities and
 selling prices and purchase rates. Employees cannot see average cost price, stock value,
 profit, reports, users or settings, and cannot delete anything or edit
@@ -189,7 +190,7 @@ described above.
   (10×350 + 10×400) ÷ 20 = **₹375**.
 - **Profit on a sale** = selling amount − (qty × average purchase price at
   the time of sale). The cost is snapshotted on each bill, so later
-  purchases never change old bills’ profit. Editing an invoice keeps the
+  purchases never change old bills’ profit. Editing an order keeps the
   original cost snapshot for products already on the bill.
 - **Net profit** = gross profit (sales − cost of goods sold) − expenses.
 - **Stock value** = current stock × average purchase price.
@@ -210,14 +211,14 @@ described above.
 1. Type the **owner password** (only field on the login screen) → Home: “Today’s sales — bills and profit after
    expenses in one glance.” Point at *Needs your attention*: low stock,
    customers owe you, you owe suppliers.
-2. **Fast billing:** New Sale → type product code `101` + Enter, add another
+2. **Fast order entry:** New Order → type product code `101` + Enter, add another
    item, enter the customer mobile number (existing customer auto-fills),
-   tap **Full** paid → Save Bill. No fast-moving grid; codes are the plain
+   tap **Full** paid → Save Order. No fast-moving grid; codes are the plain
    numbers staff know by heart.
 3. **Estimate:** switch the form to **Estimate**, save one, open
-   **Estimates**, then **Convert to Invoice** — show the rate-change flags
+   **Estimates**, then **Convert to Order** — show the rate-change flags
    and the estimate-rates vs current-rates choice.
-4. **WhatsApp + print:** on a saved invoice, share on WhatsApp to the
+4. **WhatsApp + print:** on a saved order, share on WhatsApp to the
    customer’s number; show A4 / 80mm / 58mm print sizes.
 5. **Products → Cement**: stock, selling price, average purchase price,
    purchase history. Show **Import Products (CSV)** for the full numbered

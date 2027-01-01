@@ -710,13 +710,13 @@ export function addSale(state: State, input: SaleInput): { state: State; sale: S
     estimate = s.estimates.find((e) => e.id === input.estimateId);
     if (!estimate) throw new Error('Estimate not found');
     if (estimate.status === 'converted') {
-      throw new Error(`This estimate is already converted to invoice ${estimate.convertedBillNo || ''}`.trim());
+      throw new Error(`This estimate is already converted to order ${estimate.convertedBillNo || ''}`.trim());
     }
     if (estimate.status === 'cancelled') {
       throw new Error('This estimate is cancelled and cannot be converted');
     }
     if (normalizePartyPhone(input.customerPhone) !== normalizePartyPhone(estimate.customerPhone)) {
-      throw new Error('This estimate belongs to a different customer mobile number. Convert it for the same customer, or make a new invoice.');
+      throw new Error('This estimate belongs to a different customer mobile number. Convert it for the same customer, or make a new order.');
     }
   }
 
@@ -802,7 +802,7 @@ export function addSale(state: State, input: SaleInput): { state: State; sale: S
   for (const it of items) {
     const product = s.products.find((p) => p.id === it.productId)!;
     product.stock = round2(product.stock - it.qty);
-    addMovement(s, product, sale.date, 'sale', -it.qty, it.rate, `Sale ${sale.billNo}`);
+    addMovement(s, product, sale.date, 'sale', -it.qty, it.rate, `Order ${sale.billNo}`);
   }
   s.sales.push(sale);
   if (estimate) {
@@ -817,13 +817,13 @@ export function addSale(state: State, input: SaleInput): { state: State; sale: S
 export function voidSale(state: State, saleId: string): State {
   const s = clone(state);
   const sale = s.sales.find((x) => x.id === saleId);
-  if (!sale || sale.status !== 'active') throw new Error('Only an active sale can be voided');
+  if (!sale || sale.status !== 'active') throw new Error('Only an active order can be voided');
   sale.status = 'void';
   for (const it of sale.items) {
     const product = s.products.find((p) => p.id === it.productId);
     if (!product) continue;
     product.stock = round2(product.stock + it.qty);
-    addMovement(s, product, todayStr(), 'void-sale', it.qty, it.rate, `Void sale ${sale.billNo}`);
+    addMovement(s, product, todayStr(), 'void-sale', it.qty, it.rate, `Void order ${sale.billNo}`);
   }
   return s;
 }
@@ -1126,7 +1126,7 @@ function baseSettings(): Settings {
     phone: '98765 43210',
     address: 'Shop No. 12, Main Market Road',
     gstin: '',
-    invoicePrefix: 'INV-',
+    invoicePrefix: 'ORD-',
     defaultLowStock: 10,
     nextBillSeq: 1,
     nextEstimateSeq: 1,
@@ -1407,9 +1407,9 @@ export function billShareText(state: State, sale: Sale): string {
   const due = billDue(state, sale);
   const lines = [
     `*${state.settings.shopName}*`,
-    state.settings.phone ? `Phone: ${state.settings.phone}` : '',
-    ...(sale.status !== 'active' ? [`*${sale.status.toUpperCase()} BILL — not payable*`] : []),
-    `Bill ${sale.billNo} · ${fmtDate(sale.date)}`,
+    '*ESTIMATE*',
+    ...(sale.status !== 'active' ? [`*${sale.status.toUpperCase()} ORDER — not payable*`] : []),
+    `Order ${sale.billNo} · ${fmtDate(sale.date)}`,
     `Customer: ${sale.customerName}`,
     '--------------------------',
     ...sale.items.map((i) => `${i.productName} x ${i.qty} @ ${fmtMoney(i.rate)} = ${fmtMoney(i.amount)}`),
@@ -1513,7 +1513,7 @@ export function dayClosingText(state: State, date: string): string {
     `*Day Closing — ${state.settings.shopName}*`,
     fmtDate(date),
     '--------------------------',
-    `Sales: ${fmtMoney(d.salesTotal)} (${d.billsCount} bills)`,
+    `Sales: ${fmtMoney(d.salesTotal)} (${d.billsCount} orders)`,
     `Collection: ${fmtMoney(d.collectionTotal)}${modes ? ` (${modes})` : ''}`,
     `Expenses: ${fmtMoney(d.expensesTotal)}`,
     `Purchases paid: ${fmtMoney(d.purchasesPaid)}`,
@@ -1584,7 +1584,7 @@ export function recentActivity(
     if (x.status !== 'active') return;
     tagged.push({
       kind: 'sale', id: x.id, date: x.date, seq: i,
-      title: `Sale ${x.billNo}`, sub: x.customerName, amount: x.total,
+      title: `Order ${x.billNo}`, sub: x.customerName, amount: x.total,
       view: 'sale', param: x.id,
     });
   });
@@ -1624,7 +1624,7 @@ export function setupChecklist(state: State): SetupStep[] {
     },
     { key: 'product', label: 'Add your first product', view: 'products', done: state.products.some((p) => !p.archived) },
     { key: 'purchase', label: 'Enter your first purchase', view: 'purchase-new', done: state.purchases.some((p) => p.status === 'active') },
-    { key: 'sale', label: 'Make your first sale bill', view: 'sale-new', done: state.sales.some((s) => s.status === 'active') },
+    { key: 'sale', label: 'Make your first order', view: 'sale-new', done: state.sales.some((s) => s.status === 'active') },
     {
       key: 'employee', label: 'Add an employee login', view: 'users',
       done: state.users.some((u) => u.role === 'employee'),
@@ -1678,7 +1678,7 @@ export function normalizeState(parsed: State): State {
     s.settings[key] = String(s.settings[key] || '');
   }
   if (!s.settings.shopName.trim()) s.settings.shopName = 'RTC Hardware';
-  if (!s.settings.invoicePrefix.trim()) s.settings.invoicePrefix = 'INV-';
+  if (!s.settings.invoicePrefix.trim() || ['INV-', 'INV'].includes(s.settings.invoicePrefix.trim().toUpperCase())) s.settings.invoicePrefix = 'ORD-';
   s.settings.defaultLowStock = finiteNumber(s.settings.defaultLowStock)
     ? Math.max(0, round2(s.settings.defaultLowStock))
     : DEFAULT_LOW_STOCK_THRESHOLD;
@@ -1842,7 +1842,7 @@ export function cancelEstimate(state: State, id: string): State {
   return s;
 }
 
-/** Converted estimates are kept forever so the invoice link stays intact. */
+/** Converted estimates are kept forever so the order link stays intact. */
 export function deleteEstimate(state: State, id: string): State {
   const s = clone(state);
   s.estimates = s.estimates || [];
@@ -1850,7 +1850,7 @@ export function deleteEstimate(state: State, id: string): State {
   if (!estimate) throw new Error('Estimate not found');
   if (estimate.status === 'converted') {
     throw new Error(
-      `This estimate became invoice ${estimate.convertedBillNo || ''} and cannot be deleted. The invoice stays as the record.`,
+      `This estimate became order ${estimate.convertedBillNo || ''} and cannot be deleted. The order stays as the record.`,
     );
   }
   s.estimates = s.estimates.filter((e) => e.id !== id);
@@ -1900,9 +1900,9 @@ export function estimateRateChanges(state: State, estimate: Estimate): EstimateR
 /** Plain-text estimate for WhatsApp / copy. Clearly labelled ESTIMATE. */
 export function estimateShareText(state: State, estimate: Estimate): string {
   const lines = [
-    `*ESTIMATE — ${state.settings.shopName}*`,
+    `*${state.settings.shopName}*`,
+    '*ESTIMATE*',
     ...(estimate.status === 'cancelled' ? ['*CANCELLED ESTIMATE*'] : []),
-    state.settings.phone ? `Phone: ${state.settings.phone}` : '',
     `Estimate ${estimate.estimateNo} · ${fmtDate(estimate.date)}`,
     `Customer: ${estimate.customerName} (${estimate.customerPhone})`,
     '--------------------------',
@@ -1914,19 +1914,19 @@ export function estimateShareText(state: State, estimate: Estimate): string {
     ...(estimate.discount > 0 ? [`Discount: -${fmtMoney(estimate.discount)}`] : []),
     `*Estimated Total: ${fmtMoney(estimate.total)}*`,
     `Valid for ${estimate.validityDays} days from ${fmtDate(estimate.date)}.`,
-    'This is an estimate, not a bill. Final invoice will be made at purchase.',
+    'This is an estimate, not an order. Final order will be made at purchase.',
   ];
   return lines.filter(Boolean).join('\n');
 }
 
 // ---------- edit / delete bills, parties, payments, categories ----------
 
-/** Delete invoice: stock restored, hidden everywhere, number never reused. */
+/** Delete order: stock restored, hidden everywhere, number never reused. */
 export function deleteSale(state: State, saleId: string): State {
   const s = clone(state);
   const sale = s.sales.find((x) => x.id === saleId);
   if (!sale || sale.status !== 'active') {
-    throw new Error('Only an active invoice can be deleted');
+    throw new Error('Only an active order can be deleted');
   }
   sale.status = 'deleted';
   for (const it of sale.items) {
@@ -1934,13 +1934,13 @@ export function deleteSale(state: State, saleId: string): State {
     if (!product) continue;
     product.stock = round2(product.stock + it.qty);
     addMovement(s, product, todayStr(), 'void-sale', it.qty, it.rate,
-      `Invoice deleted ${sale.billNo}`);
+      `Order deleted ${sale.billNo}`);
   }
   return s;
 }
 
 /**
- * Edit invoice atomically: old stock effect reversed, new applied,
+ * Edit order atomically: old stock effect reversed, new applied,
  * bill number unchanged. Cost snapshot per product is kept from the
  * original bill where the product was already on it.
  */
@@ -1948,7 +1948,7 @@ export function updateSale(state: State, saleId: string, input: SaleInput): Stat
   const s = clone(state);
   const sale = s.sales.find((x) => x.id === saleId);
   if (!sale || sale.status !== 'active') {
-    throw new Error('Only an active invoice can be edited');
+    throw new Error('Only an active order can be edited');
   }
   const phone = normalizePartyPhone(input.customerPhone || '');
   if (!phone) throw new Error('Enter the customer mobile number (10 digits)');
@@ -2020,7 +2020,7 @@ export function updateSale(state: State, saleId: string, input: SaleInput): Stat
     const product = s.products.find((x) => x.id === productId);
     if (product) {
       addMovement(s, product, todayStr(), 'adjustment', delta, null,
-        `Invoice edited ${sale.billNo}`);
+        `Order edited ${sale.billNo}`);
     }
   }
   Object.assign(sale, {

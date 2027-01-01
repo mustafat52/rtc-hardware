@@ -46,6 +46,14 @@ DEEP PAINTS, AQ, BIRLA, BRUSH); fresh 0001 already contains them.
 > it makes low stock one shop-wide Settings threshold (default 10,
 > stock at or below warns) and lets category delete move products to
 > another category first. Fresh 0001 already contains both — skip 0004.
+> If 0001 was run before the order-wording update, also run
+> `supabase/migrations/0005_order_prefix.sql` once (after 0003 and
+> 0004): bills are called **orders** everywhere, new order numbers use
+> the **ORD-** prefix (changed only if still the old INV- default; a
+> custom prefix is left alone), already-issued numbers are not
+> renumbered, and printed/WhatsApp bills show just **RTC Hardware**
+> with **ESTIMATE** below it for both orders and estimates. Fresh
+> 0001 already contains this — skip 0005.
 
 This creates every table with Row Level Security, owner-only cost tables,
 and the server functions that calculate stock, average price, dues and
@@ -169,13 +177,13 @@ Owner PC, owner phone, and the shop computer for employee, on the deployed site:
       switching back to the app tab).
 - [ ] Employee screens show **no** average/cost price, profit, reports,
       users or settings.
-- [ ] Owner creates an estimate, converts it to an invoice, and stock
+- [ ] Owner creates an estimate, converts it to an order, and stock
       changes only after conversion.
 - [ ] Owner switches the employee **Login OFF** in Users; the employee
       cannot log in again and their open session stops working. Switch
       **ON** and they can log in again.
 - [ ] Owner changes the employee password in Users; old password fails, new works (and differs from owner password).
-- [ ] Print one A4 invoice and one thermal receipt if a printer is used.
+- [ ] Print one A4 order and one thermal receipt if a printer is used.
 - [ ] Settings → download a backup and keep the file somewhere safe.
 
 ## Notes and limits

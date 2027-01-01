@@ -99,8 +99,12 @@ export function plainError(err: unknown): string {
   if (/violates check constraint|invalid input syntax/i.test(msg)) {
     return 'Some values are not valid (check quantities, prices and dates) and nothing was saved.';
   }
-  // RPC raise-exception messages are already plain language.
-  return msg.replace(/^.*?:\s*(?=Only |Cannot |Discount |Paid |Qty |Rate |Amount |No due|Supplier |Add at|Product |Stock |This login|Only the|Type |Enter |One of|Party |Choose |Invalid |Expense |Payment |Sale not|Purchase not|Some values|This file|.*is removed)/, '');
+  // RPC raise-exception messages are already plain language. The client
+  // calls every bill an "order", so translate any older database wording.
+  return msg
+    .replace(/\binvoices\b/g, 'orders').replace(/\bInvoices\b/g, 'Orders')
+    .replace(/\binvoice\b/g, 'order').replace(/\bInvoice\b/g, 'Order')
+    .replace(/^.*?:\s*(?=Only |Cannot |Discount |Paid |Qty |Rate |Amount |No due|Supplier |Add at|Product |Stock |This login|Only the|Type |Enter |One of|Party |Choose |Invalid |Expense |Payment |Sale not|Purchase not|Some values|This file|.*is removed)/, '');
 }
 
 // ---------------------------------------------------------------------
@@ -273,7 +277,7 @@ export function rowsToState(rows: {
         phone: str(rows.settings.phone),
         address: str(rows.settings.address),
         gstin: str(rows.settings.gstin),
-        invoicePrefix: str(rows.settings.invoice_prefix) || 'INV-',
+        invoicePrefix: ['INV-', 'INV'].includes(str(rows.settings.invoice_prefix).trim().toUpperCase()) ? 'ORD-' : (str(rows.settings.invoice_prefix) || 'ORD-'),
         defaultLowStock: rows.settings.default_low_stock === null || rows.settings.default_low_stock === undefined ? 10 : Math.max(0, num(rows.settings.default_low_stock)),
         nextBillSeq: Math.max(1, Math.round(num(rows.settings.next_bill_seq)) || 1),
         nextEstimateSeq: Math.max(1, Math.round(num(rows.settings.next_estimate_seq)) || 1),

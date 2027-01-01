@@ -53,7 +53,7 @@ create table if not exists public.shop_settings (
   phone text not null default '',
   address text not null default '',
   gstin text not null default '',
-  invoice_prefix text not null default 'INV-',
+  invoice_prefix text not null default 'ORD-',
   -- Shop-wide low-stock threshold: product is low when stock <= this.
   -- Owner changes it in Settings; there is no per-product alert qty.
   default_low_stock numeric(12,2) not null default 10 check (default_low_stock >= 0),
@@ -1051,14 +1051,14 @@ begin
     where id = p_estimate_id for update;
     if not found then raise exception 'Estimate not found'; end if;
     if v_estimate.status = 'converted' then
-      raise exception 'This estimate is already converted to invoice %',
+      raise exception 'This estimate is already converted to order %',
         coalesce(v_estimate.converted_bill_no, '');
     end if;
     if v_estimate.status = 'cancelled' then
       raise exception 'This estimate is cancelled and cannot be converted';
     end if;
     if public.normalize_party_phone(p_customer_phone) <> public.normalize_party_phone(v_estimate.customer_phone) then
-      raise exception 'This estimate belongs to a different customer mobile number. Convert it for the same customer, or make a new invoice.';
+      raise exception 'This estimate belongs to a different customer mobile number. Convert it for the same customer, or make a new order.';
     end if;
     if coalesce(p_price_basis, 'estimate') not in ('estimate', 'current') then
       raise exception 'Choose estimate rates or current rates';
@@ -1198,7 +1198,7 @@ begin
     insert into public.stock_movements
       (product_id, date, type, qty, ref, note, balance_after, created_by)
     values (v_product.id, coalesce(p_date, current_date), 'sale', -v_row.qty,
-            'Sale ' || v_bill_no, '', v_product.stock, v_me.id)
+            'Order ' || v_bill_no, '', v_product.stock, v_me.id)
     returning id into v_movement;
     insert into public.movement_rates (movement_id, rate) values (v_movement, v_row.rate);
   end loop;
@@ -1255,7 +1255,7 @@ begin
     insert into public.stock_movements
       (product_id, date, type, qty, ref, note, balance_after, created_by)
     values (v_row.product_id, current_date, 'void-sale', v_row.qty,
-            'Void sale ' || v_sale.bill_no, '', v_product.stock, v_me.id);
+            'Void order ' || v_sale.bill_no, '', v_product.stock, v_me.id);
   end loop;
 end;
 $$;
@@ -1670,7 +1670,7 @@ begin
 end;
 $$;
 
--- Converted estimates are kept so the invoice link stays intact.
+-- Converted estimates are kept so the order link stays intact.
 create or replace function public.delete_estimate(p_estimate_id uuid) returns void
 language plpgsql security definer set search_path = ''
 as $$
@@ -1681,7 +1681,7 @@ begin
   where id = p_estimate_id for update;
   if not found then raise exception 'Estimate not found'; end if;
   if v_estimate.status = 'converted' then
-    raise exception 'This estimate became invoice % and cannot be deleted. The invoice stays as the record.',
+    raise exception 'This estimate became order % and cannot be deleted. The order stays as the record.',
       coalesce(v_estimate.converted_bill_no, '');
   end if;
   delete from public.estimates where id = p_estimate_id;
@@ -1701,7 +1701,7 @@ begin
   v_me := public.require_owner();
   select * into v_sale from public.sales where id = p_sale_id for update;
   if not found or v_sale.status <> 'active' then
-    raise exception 'Only an active invoice can be deleted';
+    raise exception 'Only an active order can be deleted';
   end if;
   perform 1 from public.products p
   where p.id in (select product_id from public.sale_items where sale_id = p_sale_id)
@@ -1719,7 +1719,7 @@ begin
     insert into public.stock_movements
       (product_id, date, type, qty, ref, note, balance_after, created_by)
     values (v_row.product_id, current_date, 'void-sale', v_row.qty,
-            'Invoice deleted ' || v_sale.bill_no, '', v_product.stock, v_me.id);
+            'Order deleted ' || v_sale.bill_no, '', v_product.stock, v_me.id);
   end loop;
 end;
 $$;
@@ -1748,7 +1748,7 @@ begin
   v_me := public.require_owner();
   select * into v_sale from public.sales where id = p_sale_id for update;
   if not found or v_sale.status <> 'active' then
-    raise exception 'Only an active invoice can be edited';
+    raise exception 'Only an active order can be edited';
   end if;
   v_phone := public.normalize_party_phone(p_customer_phone);
   if v_phone = '' then
@@ -1850,7 +1850,7 @@ begin
   insert into public.stock_movements
     (product_id, date, type, qty, ref, note, balance_after, created_by)
   select d.product_id, current_date, 'adjustment', d.delta,
-         'Invoice edited ' || v_sale.bill_no, '',
+         'Order edited ' || v_sale.bill_no, '',
          (select stock from public.products where id = d.product_id)
            - coalesce((select sum((e->>'qty')::numeric)
                        from jsonb_array_elements(p_items) e
@@ -2651,7 +2651,7 @@ begin
       group by 1 having count(*) > 1
     ) dup
   ) then
-    raise exception 'This backup has duplicate invoice numbers. Nothing was restored.';
+    raise exception 'This backup has duplicate order numbers. Nothing was restored.';
   end if;
 
   delete from public.idempotency_keys;

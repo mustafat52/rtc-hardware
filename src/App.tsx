@@ -815,7 +815,7 @@ export default function App() {
     window.setTimeout(() => {
       window.print();
       // afterprint clears in most browsers; fallback so Ctrl+P later
-      // does not reprint a stale invoice.
+      // does not reprint a stale order.
       window.setTimeout(() => setPrintNode(null), 1500);
     }, 80);
   };
@@ -1027,8 +1027,8 @@ export default function App() {
   const navItems: { name: string; label: string; icon: string; ownerOnly?: boolean }[] = [
     { name: 'dashboard', label: 'Dashboard', icon: '⌂' },
     { name: 'products', label: 'Products / Stock', icon: '▦' },
-    { name: 'sale-new', label: 'New Sale', icon: '🧾' },
-    { name: 'sales', label: 'Sales', icon: '₹' },
+    { name: 'sale-new', label: 'New Order', icon: '🧾' },
+    { name: 'sales', label: 'Orders', icon: '₹' },
     { name: 'estimates', label: 'Estimates', icon: '✧' },
     { name: 'purchase-new', label: 'New Purchase', icon: '⇥' },
     { name: 'purchases', label: 'Purchases', icon: '⇤' },
@@ -1112,7 +1112,7 @@ export default function App() {
           <span className="bn-ico">▦</span>Stock
         </button>
         <button className="fab" onClick={() => go('sale-new')}>
-          <span className="bn-ico">+</span>Sale
+          <span className="bn-ico">+</span>Order
         </button>
         <button className={activeNav === 'purchases' || activeNav === 'purchase-new' ? 'active' : ''} onClick={() => go('purchases')}>
           <span className="bn-ico">⇤</span>Purchases
@@ -1166,7 +1166,7 @@ function GlobalSearch({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
           <span className="search-ico">⌕</span>
           <input
             autoFocus value={q} onChange={(e) => setQ(e.target.value)}
-            placeholder="Search product, customer, estimate or bill no…"
+            placeholder="Search product, customer, estimate or order no…"
             onKeyDown={(e) => {
               if (e.key === 'Escape') onClose();
               if (e.key === 'Enter' && firstResult) { e.preventDefault(); firstResult(); }
@@ -1176,7 +1176,7 @@ function GlobalSearch({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
           <button className="icon-btn" onClick={onClose} aria-label="Close search">✕</button>
         </div>
         <div className="search-results">
-          {!query && <p className="muted small search-hint">Type a product name or code, a customer, or a bill number like INV-0012.</p>}
+          {!query && <p className="muted small search-hint">Type a product name or code, a customer, or an order number like ORD-0012.</p>}
           {nothing && <EmptyState icon="⌕" title="Nothing found" sub={`No matches for “${q}”. Check the spelling or try a code.`} />}
           {products.length > 0 && (
             <>
@@ -1211,7 +1211,7 @@ function GlobalSearch({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
           )}
           {sales.length > 0 && (
             <>
-              <div className="search-group">Sale bills</div>
+              <div className="search-group">Orders</div>
               {sales.map((x) => (
                 <button key={x.id} className="list-row" onClick={() => jump('sale', x.id)}>
                   <span><span className="strong">{x.billNo}</span> · {x.customerName}<br /><span className="muted small">{fmtDate(x.date)}</span></span>
@@ -1468,7 +1468,7 @@ function Dashboard({
     });
     const profit = summary.netProfitToday;
     const heroSentence = summary.billsToday === 0
-      ? 'No sales yet today — tap Sale to make your first bill.'
+      ? 'No orders yet today — tap Order to make your first order.'
       : isOwner && profit !== null
         ? null // rendered below with coloured profit/loss
         : `${summary.billsToday} bill${summary.billsToday === 1 ? '' : 's'} made today.`;
@@ -1523,13 +1523,13 @@ function Dashboard({
 
     const actions = isOwner
       ? [
-          { label: 'Sale', icon: '🧾', primary: true, onTap: () => go('sale-new') },
+          { label: 'Order', icon: '🧾', primary: true, onTap: () => go('sale-new') },
           { label: 'Purchase', icon: '⇥', primary: false, onTap: () => go('purchase-new') },
           { label: 'Expense', icon: '✎', primary: false, onTap: () => go('expenses', undefined, { add: true }) },
           { label: 'Product', icon: '▦', primary: false, onTap: () => go('products', undefined, { add: true }) },
         ]
       : [
-          { label: 'Sale', icon: '🧾', primary: true, onTap: () => go('sale-new') },
+          { label: 'Order', icon: '🧾', primary: true, onTap: () => go('sale-new') },
           { label: 'Purchase', icon: '⇥', primary: false, onTap: () => go('purchase-new') },
           { label: 'Expense', icon: '✎', primary: false, onTap: () => go('expenses', undefined, { add: true }) },
           { label: 'Stock', icon: '▦', primary: false, onTap: () => go('products') },
@@ -1686,7 +1686,7 @@ function Dashboard({
       )}
 
       <div className="quick-actions">
-        <button onClick={() => go('sale-new')}><span className="qa-ico">🧾</span>New Sale</button>
+        <button onClick={() => go('sale-new')}><span className="qa-ico">🧾</span>New Order</button>
         <button onClick={() => go('purchase-new')}><span className="qa-ico">⇥</span>New Purchase</button>
         <button onClick={() => go('expenses')}><span className="qa-ico">✎</span>Add Expense</button>
         <button onClick={() => go('products')}><span className="qa-ico">▦</span>Add Product</button>
@@ -1696,7 +1696,7 @@ function Dashboard({
         <div className="stat">
           <div className="label">Today's Sales</div>
           <div className="value"><CountUp value={salesToday} money /></div>
-          <div className="note">{todaySales.length} bill{todaySales.length === 1 ? '' : 's'} today</div>
+          <div className="note">{todaySales.length} order{todaySales.length === 1 ? '' : 's'} today</div>
         </div>
         {isOwner ? (
           <>
@@ -1719,9 +1719,9 @@ function Dashboard({
         ) : (
           <>
             <div className="stat">
-              <div className="label">Bills Today</div>
+              <div className="label">Orders Today</div>
               <div className="value"><CountUp value={todaySales.length} /></div>
-              <div className="note">Sales bills made today</div>
+              <div className="note">Orders made today</div>
             </div>
             <button className="stat stat-tap" onClick={() => go('products')}>
               <div className="label">Low Stock Items</div>
@@ -1789,8 +1789,8 @@ function Dashboard({
           </div>
 
           <div className="card">
-            <h2>Recent Sales</h2>
-            {recentSales.length === 0 && <p className="muted">No sales yet. Tap New Sale to make your first bill.</p>}
+            <h2>Recent Orders</h2>
+            {recentSales.length === 0 && <p className="muted">No orders yet. Tap New Order to make your first order.</p>}
             {recentSales.map((x) => (
               <button key={x.id} className="list-row" onClick={() => go('sale', x.id)}>
                 <span>
@@ -1853,8 +1853,8 @@ function Dashboard({
 function More({ ctx, installAvailable, onInstall }: { ctx: Ctx; installAvailable: boolean; onInstall: () => void }) {
   const { go, isOwner } = ctx;
   const items: { name: string; label: string; icon: string; sub: string; ownerOnly?: boolean }[] = [
-    { name: 'sales', label: 'Sales', icon: '₹', sub: 'All sale bills' },
-    { name: 'estimates', label: 'Estimates', icon: '✧', sub: 'Quotations, convert to invoice' },
+    { name: 'sales', label: 'Orders', icon: '₹', sub: 'All orders' },
+    { name: 'estimates', label: 'Estimates', icon: '✧', sub: 'Quotations, convert to order' },
     { name: 'purchase-new', label: 'New Purchase', icon: '⇥', sub: 'Add stock purchase' },
     { name: 'expenses', label: 'Expenses', icon: '✎', sub: 'Rent, salary, transport…' },
     { name: 'customers', label: 'Customers', icon: '◉', sub: 'Customer dues' },
@@ -2590,7 +2590,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
   const doArchive = async () => {
     const ok = await confirm({
       title: `Remove "${product.name}"?`,
-      message: 'It will disappear from the product list and new bills. Its purchase and sale history stays saved in old bills.',
+      message: 'It will disappear from the product list and new orders. Its purchase and order history stays saved in old orders.',
       confirmLabel: 'Remove Product',
       danger: true,
     });
@@ -2734,13 +2734,13 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       </div>
 
       <div className="card">
-        <h2>Sales History</h2>
+        <h2>Order History</h2>
         {salesHistory.length === 0 && <p className="muted">No sales recorded for this product yet.</p>}
         {salesHistory.length > 0 && (
           <div className="table-wrap">
             <table>
               <thead>
-                <tr><th>Date</th><th>Bill No</th><th>Customer</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Amount</th></tr>
+                <tr><th>Date</th><th>Order No</th><th>Customer</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Amount</th></tr>
               </thead>
               <tbody>
                 {salesHistory.slice(0, 100).map((r, i) => (
@@ -2817,8 +2817,8 @@ export interface BillPrefill {
   customerPhone?: string;
   items?: ItemRow[];
   discount?: string;
-  /** Sale form mode: invoice (default), estimate, edit invoice, edit estimate, convert. */
-  docType?: 'invoice' | 'estimate';
+  /** Order form mode: order (default), estimate, edit order, edit estimate, convert. */
+  docType?: 'order' | 'estimate';
   editSaleId?: string;
   editEstimateId?: string;
   convertEstimateId?: string;
@@ -3533,7 +3533,7 @@ function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
               <input className="input input-lg" value={supplierName} readOnly={!!knownSupplier && knownSupplier.name !== knownSupplier.phone} onChange={(e) => setSupplierName(e.target.value)} placeholder="e.g. Patel Building Materials" />
             </Field>
             <DateField label="Purchase date" value={date} onChange={setDate} />
-            <Field label="Supplier bill / invoice no">
+            <Field label="Supplier bill no">
               <input className="input" value={billNo} onChange={(e) => setBillNo(e.target.value)} placeholder="e.g. PB-1105" />
             </Field>
           </div>
@@ -3678,23 +3678,21 @@ function PurchaseDetail({ ctx, id }: { ctx: Ctx; id: string }) {
   );
 }
 
-// ---------------------------------------------------------------- Sales
+// ---------------------------------------------------------------- Orders
 
-function invoiceNode(state: State, sale: Sale, size: ReceiptSize = 'a4'): ReactNode {
+function orderNode(state: State, sale: Sale, size: ReceiptSize = 'a4'): ReactNode {
   const cfg = state.settings;
   const due = billDue(state, sale);
   const thermal = size !== 'a4';
   return (
-    <div className={`invoice receipt-${size}`}>
-      <div className="inv-head">
+    <div className={`order-doc receipt-${size}`}>
+      <div className="doc-head">
         <h1>{cfg.shopName}</h1>
-        {cfg.address && <div>{cfg.address}</div>}
-        {cfg.phone && <div>Phone: {cfg.phone}</div>}
-        {cfg.gstin && <div>GSTIN: {cfg.gstin}</div>}
       </div>
+      <div className="doc-title">ESTIMATE</div>
       {sale.status !== 'active' && <div className="print-status">{sale.status.toUpperCase()}</div>}
-      <div className="inv-meta">
-        <span><strong>Bill No:</strong> {sale.billNo}</span>
+      <div className="doc-meta">
+        <span><strong>Order No:</strong> {sale.billNo}</span>
         <span><strong>Date:</strong> {fmtDate(sale.date)}</span>
       </div>
       <div style={{ marginBottom: 12 }}>
@@ -3717,14 +3715,14 @@ function invoiceNode(state: State, sale: Sale, size: ReceiptSize = 'a4'): ReactN
           ))}
         </tbody>
       </table>
-      <div className="inv-totals">
+      <div className="doc-totals">
         <div className="t-row"><span>Subtotal</span><span>{fmtMoney(sale.subtotal)}</span></div>
         {sale.discount > 0 && <div className="t-row"><span>Discount</span><span>-{fmtMoney(sale.discount)}</span></div>}
         <div className="t-row" style={{ fontWeight: 800, fontSize: 16 }}><span>Total</span><span>{fmtMoney(sale.total)}</span></div>
         <div className="t-row"><span>Paid ({sale.paymentMode})</span><span>{fmtMoney(round2(sale.total - due))}</span></div>
         {due > 0 && <div className="t-row"><span><strong>Due</strong></span><span><strong>{fmtMoney(due)}</strong></span></div>}
       </div>
-      <div className="inv-foot">Thank you for your business!</div>
+      <div className="doc-foot">Thank you for your business!</div>
     </div>
   );
 }
@@ -3733,15 +3731,12 @@ function estimateNode(state: State, estimate: Estimate, size: ReceiptSize = 'a4'
   const cfg = state.settings;
   const thermal = size !== 'a4';
   return (
-    <div className={`invoice receipt-${size}`}>
-      <div className="inv-head">
+    <div className={`order-doc receipt-${size}`}>
+      <div className="doc-head">
         <h1>{cfg.shopName}</h1>
-        {cfg.address && <div>{cfg.address}</div>}
-        {cfg.phone && <div>Phone: {cfg.phone}</div>}
-        {cfg.gstin && <div>GSTIN: {cfg.gstin}</div>}
       </div>
-      <div className="inv-doc-title">ESTIMATE</div>
-      <div className="inv-meta">
+      <div className="doc-title">ESTIMATE</div>
+      <div className="doc-meta">
         <span><strong>Estimate No:</strong> {estimate.estimateNo}</span>
         <span><strong>Date:</strong> {fmtDate(estimate.date)}</span>
       </div>
@@ -3765,13 +3760,13 @@ function estimateNode(state: State, estimate: Estimate, size: ReceiptSize = 'a4'
           ))}
         </tbody>
       </table>
-      <div className="inv-totals">
+      <div className="doc-totals">
         <div className="t-row"><span>Subtotal</span><span>{fmtMoney(estimate.subtotal)}</span></div>
         {estimate.discount > 0 && <div className="t-row"><span>Discount</span><span>-{fmtMoney(estimate.discount)}</span></div>}
         <div className="t-row" style={{ fontWeight: 800, fontSize: 16 }}><span>Estimate Total</span><span>{fmtMoney(estimate.total)}</span></div>
       </div>
-      <div className="inv-foot">
-        This is an estimate, not a bill. Valid for {estimate.validityDays} day(s) from {fmtDate(estimate.date)}.
+      <div className="doc-foot">
+        This is an estimate, not an order. Valid for {estimate.validityDays} day(s) from {fmtDate(estimate.date)}.
       </div>
     </div>
   );
@@ -3794,7 +3789,7 @@ function Estimates({ ctx }: { ctx: Ctx }) {
       <div className="page-head">
         <div>
           <h1>Estimates</h1>
-          <div className="sub">Quotations — no stock or dues change until converted to an invoice.</div>
+          <div className="sub">Quotations — no stock or dues change until converted to an order.</div>
         </div>
         <button
           className="btn"
@@ -3843,7 +3838,7 @@ function Estimates({ ctx }: { ctx: Ctx }) {
                   <strong>{e.estimateNo} · {e.customerName}</strong>
                   <span className="muted small">
                     {e.customerPhone} · {fmtDate(e.date)} · {age === 0 ? 'today' : `${age} day(s) old`}
-                    {e.convertedBillNo ? ` · Invoice ${e.convertedBillNo}` : ''}
+                    {e.convertedBillNo ? ` · Order ${e.convertedBillNo}` : ''}
                   </span>
                 </span>
                 <span className="list-side">
@@ -3949,7 +3944,7 @@ function EstimateDetail({ ctx, id }: { ctx: Ctx; id: string }) {
           <div><span className="muted small">Created by</span><strong>{estimate.createdBy || '—'}</strong></div>
           {estimate.convertedBillNo && (
             <div>
-              <span className="muted small">Converted invoice</span>
+              <span className="muted small">Converted order</span>
               <button
                 className="link-button"
                 onClick={() => estimate.convertedSaleId && go('sale', estimate.convertedSaleId)}
@@ -3980,7 +3975,7 @@ function EstimateDetail({ ctx, id }: { ctx: Ctx; id: string }) {
           {estimate.discount > 0 && <div className="t-row"><span>Discount</span><span>-{fmtMoney(estimate.discount)}</span></div>}
           <div className="t-row grand"><span>Estimate total</span><span>{fmtMoney(estimate.total)}</span></div>
         </div>
-        <p className="muted small">This is an estimate, not a bill. Stock and dues change only after conversion.</p>
+        <p className="muted small">This is an estimate, not an order. Stock and dues change only after conversion.</p>
       </div>
 
       <div className="card">
@@ -4008,7 +4003,7 @@ function EstimateDetail({ ctx, id }: { ctx: Ctx; id: string }) {
             <button
               className="btn"
               onClick={() => go('sale-new', undefined, {
-                docType: 'invoice',
+                docType: 'order',
                 convertEstimateId: estimate.id,
                 customerName: estimate.customerName === estimate.customerPhone ? '' : estimate.customerName,
                 customerPhone: estimate.customerPhone,
@@ -4023,7 +4018,7 @@ function EstimateDetail({ ctx, id }: { ctx: Ctx; id: string }) {
                 }),
               })}
             >
-              Convert to Invoice
+              Convert to Order
             </button>
           )}
           {canEdit && (
@@ -4056,7 +4051,7 @@ function EstimateDetail({ ctx, id }: { ctx: Ctx; id: string }) {
           )}
           {estimate.status === 'converted' && (
             <p className="muted small" style={{ margin: 0 }}>
-              Converted estimates are kept so the invoice link stays intact.
+              Converted estimates are kept so the order link stays intact.
             </p>
           )}
         </div>
@@ -4086,21 +4081,21 @@ function Sales({ ctx }: { ctx: Ctx }) {
     <div>
       <div className="page-head">
         <div>
-          <h1>Sales</h1>
-          <div className="sub">Bills made for customers</div>
+          <h1>Orders</h1>
+          <div className="sub">Orders made for customers</div>
         </div>
-        <button className="btn" onClick={() => go('sale-new')}>+ New Sale</button>
+        <button className="btn" onClick={() => go('sale-new')}>+ New Order</button>
       </div>
       <div className="toolbar">
-        <input className="input grow" placeholder="Search customer, bill no or phone…" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <input className="input grow" placeholder="Search customer, order no or phone…" value={search} onChange={(e) => setSearch(e.target.value)} />
         <input className="input" type="date" value={from} onChange={(e) => setFrom(e.target.value)} aria-label="From date" />
         <input className="input" type="date" value={to} onChange={(e) => setTo(e.target.value)} aria-label="To date" />
       </div>
       {dateError && <div className="error-box">{dateError}</div>}
       {sales.length > showCount && <button className="btn secondary" onClick={() => setShowCount((c) => c + 200)}>Show more sales ({showCount} of {sales.length})</button>}
       {sales.length === 0 && !dateError && (
-        <EmptyState icon="🧾" title="No sales found" sub="Bills you make for customers will appear here."
-          actionLabel="+ New Sale" onAction={() => go('sale-new')} />
+        <EmptyState icon="🧾" title="No orders found" sub="Orders you make for customers will appear here."
+          actionLabel="+ New Order" onAction={() => go('sale-new')} />
       )}
       {sales.length > 0 && (
         <div className="card" style={{ padding: '4px 16px' }}>
@@ -4133,8 +4128,8 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
   const [customerName, setCustomerName] = useState(prefill?.customerName || draft?.customerName || '');
   const [customerPhone, setCustomerPhone] = useState(prefill?.customerPhone || draft?.customerPhone || '');
   const [date, setDate] = useState(prefill?.date || draft?.date || todayStr());
-  const [docType, setDocType] = useState<'invoice' | 'estimate'>(
-    prefill?.docType || draft?.docType || 'invoice',
+  const [docType, setDocType] = useState<'order' | 'estimate'>(
+    prefill?.docType || (draft?.docType === 'estimate' ? 'estimate' : 'order'),
   );
   const [validityDays, setValidityDays] = useState(prefill?.validityDays || draft?.validityDays || '7');
   const [priceBasis, setPriceBasis] = useState<'estimate' | 'current'>('estimate');
@@ -4301,7 +4296,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
             });
             const fresh = await refresh();
             const sale = fresh.sales.find((x) => x.id === editSale.id);
-            if (!sale) throw new Error('Invoice saved but could not be loaded.');
+            if (!sale) throw new Error('Order saved but could not be loaded.');
             return { state: fresh, sale };
           }
           const created = await backend.createSale({
@@ -4312,7 +4307,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
           }, requestId.current);
           const fresh = await refresh();
           const sale = fresh.sales.find((x) => x.id === created.id);
-          if (!sale) throw new Error('Bill saved but could not be loaded. Open Sales to see it.');
+          if (!sale) throw new Error('Order saved but could not be loaded. Open Orders to see it.');
           return { state: fresh, sale };
         }
         if (editSale) {
@@ -4323,7 +4318,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
           });
           setState(next);
           const sale = next.sales.find((x) => x.id === editSale.id);
-          if (!sale) throw new Error('Invoice saved but could not be loaded.');
+          if (!sale) throw new Error('Order saved but could not be loaded.');
           return { state: next, sale };
         }
         const r = addSale(state, {
@@ -4343,12 +4338,12 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
       });
       clearDraft(draftKey);
       toast(editSale
-        ? `Invoice updated · ${result.sale.billNo}`
+        ? `Order updated · ${result.sale.billNo}`
         : convertEstimate
-          ? `Invoice saved · ${result.sale.billNo} · estimate converted`
-          : `Sale saved · ${result.sale.billNo}`);
+          ? `Order saved · ${result.sale.billNo} · estimate converted`
+          : `Order saved · ${result.sale.billNo}`);
       go('sale', result.sale.id);
-      if (andPrint) printDoc(invoiceNode(result.state, result.sale, result.state.settings.receiptSize || 'a4'));
+      if (andPrint) printDoc(orderNode(result.state, result.sale, result.state.settings.receiptSize || 'a4'));
     } catch (err) {
       if (err instanceof Error && err.message !== '__busy__') setError(err.message);
     }
@@ -4359,21 +4354,21 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
       <button className="back-link" onClick={() => go(
         docType === 'estimate' || convertEstimate ? 'estimates' : 'sales',
       )}>
-        ← {docType === 'estimate' || convertEstimate ? 'Estimates' : 'Sales'}
+        ← {docType === 'estimate' || convertEstimate ? 'Estimates' : 'Orders'}
       </button>
       <div className="page-head">
         <div>
           <h1>
-            {editSale ? `Edit Invoice ${editSale.billNo}`
+            {editSale ? `Edit Order ${editSale.billNo}`
               : editEstimate ? `Edit Estimate ${editEstimate.estimateNo}`
-              : convertEstimate ? `Convert ${convertEstimate.estimateNo} to Invoice`
+              : convertEstimate ? `Convert ${convertEstimate.estimateNo} to Order`
               : docType === 'estimate' ? 'New Estimate'
-              : 'New Sale / Bill'}
+              : 'New Order'}
           </h1>
           <div className="sub">
             {docType === 'estimate'
               ? 'Quotation only — stock and dues do not change.'
-              : 'Enter product code, add items, save — bill in seconds.'}
+              : 'Enter product code, add items, save — order in seconds.'}
           </div>
         </div>
       </div>
@@ -4381,10 +4376,10 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
         <div className="doc-toggle" role="group" aria-label="Document type">
           <button
             type="button"
-            className={docType === 'invoice' ? 'active' : ''}
-            onClick={() => setDocType('invoice')}
+            className={docType === 'order' ? 'active' : ''}
+            onClick={() => setDocType('order')}
           >
-            Invoice
+            Order
           </button>
           <button
             type="button"
@@ -4404,7 +4399,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
             <p className="muted small">
               Estimate {convertEstimate.estimateNo} · {fmtDate(convertEstimate.date)}
               {' · '}{estimateAgeDays(convertEstimate)} day(s) old.
-              Stock is checked when you save the invoice.
+              Stock is checked when you save the order.
             </p>
             <div className="rate-change-list">
               {rateChanges.map((c) => (
@@ -4520,7 +4515,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
             <Field label="Customer name" hint={knownCustomer && knownCustomer.name !== knownCustomer.phone ? 'existing — edit in Customers to rename' : 'optional'}>
               <input className="input input-lg" value={customerName} readOnly={!!knownCustomer && knownCustomer.name !== knownCustomer.phone} onChange={(e) => setCustomerName(e.target.value)} placeholder="Customer name" />
             </Field>
-            <DateField label={docType === 'estimate' ? 'Estimate date' : 'Sale date'} value={date} onChange={setDate} />
+            <DateField label={docType === 'estimate' ? 'Estimate date' : 'Order date'} value={date} onChange={setDate} />
             {docType === 'estimate' ? (
               <Field label="Valid for (days)" helper="Estimate validity shown on print/share">
                 <input
@@ -4558,8 +4553,8 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
               phase={save.phase}
               label={docType === 'estimate'
                 ? (editEstimate ? 'Save Estimate Changes' : 'Save Estimate')
-                : editSale ? 'Save Invoice Changes'
-                : convertEstimate ? 'Save Invoice' : 'Save Bill'}
+                : editSale ? 'Save Order Changes'
+                : convertEstimate ? 'Save Order' : 'Save Order'}
             />
             <SaveButton
               phase={save.phase} label="Save & Print" savingLabel="Saving…" savedLabel="Saved"
@@ -4584,7 +4579,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
           </span>
           <SaveButton
             phase={save.phase}
-            label={docType === 'estimate' ? 'Save Estimate' : editSale ? 'Save Changes' : 'Save Bill'}
+            label={docType === 'estimate' ? 'Save Estimate' : editSale ? 'Save Changes' : 'Save Order'}
             className="btn sticky-save"
           />
         </div>
@@ -4600,7 +4595,7 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
   const [receiptSize, setReceiptSize] = useState<ReceiptSize>(state.settings.receiptSize || 'a4');
   const sale = state.sales.find((s) => s.id === id);
   if (!sale) {
-    return <div className="empty"><p>Sale not found.</p><button className="btn" onClick={() => go('sales')}>Back to Sales</button></div>;
+    return <div className="empty"><p>Order not found.</p><button className="btn" onClick={() => go('sales')}>Back to Orders</button></div>;
   }
   const due = billDue(state, sale);
   const customer = sale.customerId ? state.customers.find((c) => c.id === sale.customerId) : undefined;
@@ -4610,9 +4605,9 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
 
   const doDelete = async () => {
     const ok = await confirm({
-      title: `Delete invoice ${sale.billNo}?`,
+      title: `Delete order ${sale.billNo}?`,
       message: 'Delete = remove this bill, add stock back and remove its dues/profit. The bill number will not be reused.',
-      confirmLabel: 'Delete Invoice',
+      confirmLabel: 'Delete Order',
       danger: true,
     });
     if (!ok) return;
@@ -4624,16 +4619,16 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       } else {
         setState(deleteSale(state, sale.id));
       }
-      toast('Invoice deleted — stock added back');
+      toast('Order deleted — stock added back');
       go('sales');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not delete invoice');
+      setError(err instanceof Error ? err.message : 'Could not delete order');
     }
   };
 
   const doEdit = () => {
     go('sale-new', undefined, {
-      docType: 'invoice',
+      docType: 'order',
       editSaleId: sale.id,
       customerName: sale.customerName === sale.customerPhone ? '' : sale.customerName,
       customerPhone: sale.customerPhone,
@@ -4651,7 +4646,7 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
   const shareText = billShareText(state, sale);
   const waLink = whatsappLink(sale.customerPhone, shareText);
   const copyBill = async () => {
-    if (await copyText(shareText)) toast('Bill text copied — paste it anywhere');
+    if (await copyText(shareText)) toast('Order text copied — paste it anywhere');
     else toast('Could not copy bill text', 'error');
   };
 
@@ -4683,10 +4678,10 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
 
   return (
     <div>
-      <button className="back-link" onClick={() => go('sales')}>← Sales</button>
+      <button className="back-link" onClick={() => go('sales')}>← Orders</button>
       <div className="page-head">
         <div>
-          <h1>Bill {sale.billNo} {sale.status === 'void' && <span className="badge red">VOID</span>}{sale.status === 'deleted' && <span className="badge red">DELETED</span>}{sale.editedAt && <span className="badge amber">Edited</span>}</h1>
+          <h1>Order {sale.billNo} {sale.status === 'void' && <span className="badge red">VOID</span>}{sale.status === 'deleted' && <span className="badge red">DELETED</span>}{sale.editedAt && <span className="badge amber">Edited</span>}</h1>
           <div className="sub">
             {fmtDate(sale.date)} · {sale.customerName}
             {sale.customerPhone ? ` · ${sale.customerPhone}` : ''} · {sale.paymentMode} · by {sale.createdBy}
@@ -4696,22 +4691,22 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
           {waLink && sale.status === 'active' && (
             <a className="btn whatsapp-btn" href={waLink} target="_blank" rel="noreferrer">Share on WhatsApp</a>
           )}
-          <button className="btn secondary" onClick={copyBill}>Copy Bill Text</button>
+          <button className="btn secondary" onClick={copyBill}>Copy Order Text</button>
           <span className="print-group">
             <select
               className="input print-size" value={receiptSize} aria-label="Print size"
               onChange={(e) => chooseReceiptSize(e.target.value as ReceiptSize)}
             >
-              <option value="a4">A4 Invoice</option>
+              <option value="a4">A4 Order</option>
               <option value="80mm">80mm Receipt</option>
               <option value="58mm">58mm Receipt</option>
             </select>
-            <button className="btn secondary" onClick={() => printDoc(invoiceNode(state, sale, receiptSize))}>Print</button>
+            <button className="btn secondary" onClick={() => printDoc(orderNode(state, sale, receiptSize))}>Print</button>
           </span>
           {due > 0 && customer && sale.status === 'active' && <button className="btn" onClick={() => setShowPay(true)}>Receive Payment</button>}
-          <button className="btn secondary" onClick={repeat}>↻ Repeat Bill</button>
-          {isOwner && sale.status === 'active' && <button className="btn secondary" onClick={doEdit}>Edit Invoice</button>}
-          {isOwner && sale.status === 'active' && <button className="btn danger" onClick={doDelete}>Delete Invoice</button>}
+          <button className="btn secondary" onClick={repeat}>↻ Repeat Order</button>
+          {isOwner && sale.status === 'active' && <button className="btn secondary" onClick={doEdit}>Edit Order</button>}
+          {isOwner && sale.status === 'active' && <button className="btn danger" onClick={doDelete}>Delete Order</button>}
         </div>
       </div>
       {error && <div className="error-box">{error}</div>}
@@ -5168,14 +5163,14 @@ function PartyDetail({ ctx, type, id }: { ctx: Ctx; type: 'supplier' | 'customer
       </div>
 
       <div className="card">
-        <h2>Bills</h2>
+        <h2>Orders</h2>
         {bills.length === 0 && <p className="muted">No bills yet.</p>}
         {bills.slice(0, 100).map((b) => {
           const due = billDue(state, b);
           return (
             <button key={b.id} className="list-row" onClick={() => go(type === 'supplier' ? 'purchase' : 'sale', b.id)}>
               <span>
-                <span className="strong">Bill {b.billNo}</span>
+                <span className="strong">Order {b.billNo}</span>
                 {b.status === 'void' && <span className="badge red" style={{ marginLeft: 8 }}>VOID</span>}
                 {b.editedAt && <span className="badge amber" style={{ marginLeft: 8 }}>Edited</span>}
                 <br />
@@ -5253,11 +5248,11 @@ function Reports({ ctx }: { ctx: Ctx }) {
   const exportCsv = (kind: 'sales' | 'purchases' | 'expenses' | 'stock') => {
     if (rangeError) return;
     if (kind === 'sales') {
-      const rows: (string | number)[][] = [['Bill No', 'Date', 'Customer', 'Phone', 'Items', 'Subtotal', 'Discount', 'Total', 'Paid', 'Due', 'Mode', 'Status']];
+      const rows: (string | number)[][] = [['Order No', 'Date', 'Customer', 'Phone', 'Items', 'Subtotal', 'Discount', 'Total', 'Paid', 'Due', 'Mode', 'Status']];
       for (const s of state.sales.filter((x) => x.status !== 'deleted' && x.date >= range.from && x.date <= range.to)) {
         rows.push([s.billNo, s.date, s.customerName, s.customerPhone, s.items.map((i) => `${i.productName} x${i.qty}`).join('; '), s.subtotal, s.discount, s.total, round2(s.total - billDue(state, s)), billDue(state, s), s.paymentMode, s.status]);
       }
-      download(`sales-${range.from}-to-${range.to}.csv`, toCsv(rows));
+      download(`orders-${range.from}-to-${range.to}.csv`, toCsv(rows));
     } else if (kind === 'purchases') {
       const rows: (string | number)[][] = [['Supplier', 'Date', 'Bill No', 'Items', 'Subtotal', 'Discount', 'Total', 'Paid', 'Due', 'Mode', 'Status']];
       for (const p of state.purchases.filter((x) => x.status !== 'deleted' && x.date >= range.from && x.date <= range.to)) {
@@ -5280,14 +5275,14 @@ function Reports({ ctx }: { ctx: Ctx }) {
   };
 
   const reportNode = (
-    <div className="invoice receipt-a4">
-      <div className="inv-head">
+    <div className="order-doc receipt-a4">
+      <div className="doc-head">
         <h1>{state.settings.shopName}</h1>
         <div>Profit &amp; Loss Report · {fmtDate(range.from)} to {fmtDate(range.to)}</div>
       </div>
       <table>
         <tbody>
-          <tr><td>Total Sales ({pl.salesCount} bills)</td><td className="num">{fmtMoney(pl.salesTotal)}</td></tr>
+          <tr><td>Total Sales ({pl.salesCount} orders)</td><td className="num">{fmtMoney(pl.salesTotal)}</td></tr>
           <tr><td>Cost of goods sold (at avg purchase price)</td><td className="num">-{fmtMoney(pl.cogs)}</td></tr>
           <tr><td><strong>Gross Profit</strong></td><td className="num"><strong>{fmtMoney(pl.grossProfit)}</strong></td></tr>
           <tr><td>Total Expenses</td><td className="num">-{fmtMoney(pl.expensesTotal)}</td></tr>
@@ -5326,7 +5321,7 @@ function Reports({ ctx }: { ctx: Ctx }) {
         <div className="stat">
           <div className="label">Total Sales</div>
           <div className="value">{fmtMoney(pl.salesTotal)}</div>
-          <div className="note">{pl.salesCount} bills</div>
+          <div className="note">{pl.salesCount} orders</div>
         </div>
         <div className="stat">
           <div className="label">Gross Profit</div>
@@ -5423,7 +5418,7 @@ function Reports({ ctx }: { ctx: Ctx }) {
           </button>
         </div>
         <div className="closing-grid">
-          <div><span className="k">Sales ({closing.billsCount} bills)</span><span className="v">{fmtMoney(closing.salesTotal)}</span></div>
+          <div><span className="k">Sales ({closing.billsCount} orders)</span><span className="v">{fmtMoney(closing.salesTotal)}</span></div>
           <div><span className="k">Collection</span><span className="v">{fmtMoney(closing.collectionTotal)}</span></div>
           <div><span className="k">Expenses</span><span className="v">-{fmtMoney(closing.expensesTotal)}</span></div>
           <div><span className="k">Purchases paid</span><span className="v">-{fmtMoney(closing.purchasesPaid)}</span></div>
@@ -5446,9 +5441,9 @@ function Reports({ ctx }: { ctx: Ctx }) {
 
       <div className="card">
         <h2>Download (CSV / Excel)</h2>
-        <p className="muted small">Sales, purchases and expenses download for the selected period. Stock downloads current stock.</p>
+        <p className="muted small">Orders, purchases and expenses download for the selected period. Stock downloads current stock.</p>
         <div className="btn-row">
-          <button className="btn secondary" onClick={() => exportCsv('sales')}>Sales CSV</button>
+          <button className="btn secondary" onClick={() => exportCsv('sales')}>Orders CSV</button>
           <button className="btn secondary" onClick={() => exportCsv('purchases')}>Purchases CSV</button>
           <button className="btn secondary" onClick={() => exportCsv('expenses')}>Expenses CSV</button>
           <button className="btn secondary" onClick={() => exportCsv('stock')}>Stock CSV</button>
@@ -5661,7 +5656,7 @@ function Settings({ ctx }: { ctx: Ctx }) {
   const [phone, setPhone] = useState(state.settings.phone);
   const [address, setAddress] = useState(state.settings.address);
   const [gstin, setGstin] = useState(state.settings.gstin);
-  const [invoicePrefix, setInvoicePrefix] = useState(state.settings.invoicePrefix);
+  const [orderPrefix, setOrderPrefix] = useState(state.settings.invoicePrefix);
   const [defaultLowStock, setDefaultLowStock] = useState(String(state.settings.defaultLowStock));
   const [receiptSize, setReceiptSize] = useState<ReceiptSize>(state.settings.receiptSize || 'a4');
   const [error, setError] = useState('');
@@ -5674,7 +5669,7 @@ function Settings({ ctx }: { ctx: Ctx }) {
     if (!shopName.trim()) return setError('Shop name is required');
     if (phone.trim() && !normalizePartyPhone(phone)) return setError('Shop phone must be a valid 10-digit mobile number, or leave it blank');
     if (gstin.trim() && !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(gstin.trim().toUpperCase())) return setError('GSTIN format looks wrong — check it or leave it blank');
-    if (invoicePrefix.trim().length > 12) return setError('Invoice prefix is too long — keep it short, like INV-');
+    if (orderPrefix.trim().length > 12) return setError('Order prefix is too long — keep it short, like ORD-');
     if (!isValidNumberText(defaultLowStock) || num(defaultLowStock) < 0) return setError('Low stock alert qty cannot be negative');
     setError('');
     try {
@@ -5684,7 +5679,7 @@ function Settings({ ctx }: { ctx: Ctx }) {
           phone: phone.trim(),
           address: address.trim(),
           gstin: gstin.trim().toUpperCase(),
-          invoicePrefix: invoicePrefix.trim() || 'INV-',
+          invoicePrefix: orderPrefix.trim() || 'ORD-',
           defaultLowStock: num(defaultLowStock),
           receiptSize,
         };
@@ -5774,7 +5769,7 @@ function Settings({ ctx }: { ctx: Ctx }) {
     }
     const ok = await confirm({
       title: 'Clear ALL data and start fresh?',
-      message: 'Products, purchases, sales and expenses will be deleted. Logins and shop settings stay. Download a backup first if needed.',
+      message: 'Products, purchases, orders and expenses will be deleted. Logins and shop settings stay. Download a backup first if needed.',
       confirmLabel: 'Clear All Data',
       danger: true,
     });
@@ -5807,7 +5802,7 @@ function Settings({ ctx }: { ctx: Ctx }) {
       <div className="page-head">
         <div>
           <h1>Settings</h1>
-          <div className="sub">Shop details shown on printed bills</div>
+          <div className="sub">Shop details and order settings</div>
         </div>
       </div>
       {error && <div className="error-box">{error}</div>}
@@ -5828,17 +5823,17 @@ function Settings({ ctx }: { ctx: Ctx }) {
             <Field label="Address" span2>
               <textarea className="input" value={address} onChange={(e) => setAddress(e.target.value)} rows={2} />
             </Field>
-            <Field label="Invoice prefix" hint="bill numbers like INV-0001">
-              <input className="input" value={invoicePrefix} onChange={(e) => setInvoicePrefix(e.target.value)} />
+            <Field label="Order prefix" hint="order numbers like ORD-0001">
+              <input className="input" value={orderPrefix} onChange={(e) => setOrderPrefix(e.target.value)} />
             </Field>
             <Field label="Low stock alert qty" helper="Every product warns at this stock or below">
               <input className="input" type="number" min="0" step="any" inputMode="decimal" value={defaultLowStock} onChange={(e) => setDefaultLowStock(e.target.value)} />
             </Field>
-            <Field label="Bill print size" helper="A4 invoice or thermal receipt">
+            <Field label="Bill print size" helper="A4 order or thermal receipt">
               <Segmented
-                options={['A4 Invoice', '80mm Receipt', '58mm Receipt']}
-                value={receiptSize === 'a4' ? 'A4 Invoice' : receiptSize === '80mm' ? '80mm Receipt' : '58mm Receipt'}
-                onChange={(v) => setReceiptSize(v === 'A4 Invoice' ? 'a4' : v === '80mm Receipt' ? '80mm' : '58mm')}
+                options={['A4 Order', '80mm Receipt', '58mm Receipt']}
+                value={receiptSize === 'a4' ? 'A4 Order' : receiptSize === '80mm' ? '80mm Receipt' : '58mm Receipt'}
+                onChange={(v) => setReceiptSize(v === 'A4 Order' ? 'a4' : v === '80mm Receipt' ? '80mm' : '58mm')}
                 ariaLabel="Bill print size"
               />
             </Field>

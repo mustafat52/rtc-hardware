@@ -62,7 +62,7 @@ describe('sales, stock and profit', () => {
     state = saleRes.state;
     expect(state.products[0].stock).toBe(15);
     expect(saleRes.sale.items[0].avgCost).toBe(350);
-    expect(saleRes.sale.billNo).toBe('INV-0001');
+    expect(saleRes.sale.billNo).toBe('ORD-0001');
 
     state = addExpense(state, { date: todayStr(), category: 'Transport', amount: 200, paymentMode: 'Cash', note: '', createdBy: 'owner' });
     const pl = profitLoss(state, todayStr(), todayStr());
@@ -230,7 +230,7 @@ describe('polish pass: discount, reorder, sharing', () => {
     expect(normalizePhone('98200 11223')).toBe('919820011223');
     expect(normalizePhone('+91 98200 11223')).toBe('919820011223');
     expect(normalizePhone('09820011223')).toBe('919820011223');
-    expect(whatsappLink('9820011223', 'Bill INV-1')).toContain('https://wa.me/919820011223?text=');
+    expect(whatsappLink('9820011223', 'Order ORD-1')).toContain('https://wa.me/919820011223?text=');
     expect(whatsappLink('12345', 'hi')).toBeNull();
     expect(whatsappLink('', 'hi')).toBeNull();
   });
@@ -243,7 +243,7 @@ describe('polish pass: discount, reorder, sharing', () => {
       discount: 100, paid: 400, paymentMode: 'Cash', createdBy: 'owner',
     });
     const text = billShareText(state, sale);
-    expect(text).toContain('INV-0001');
+    expect(text).toContain('ORD-0001');
     expect(text).toContain('Cement 50kg Bag x 2');
     expect(text).toContain('Total: ₹900');
     expect(text).toContain('Due: ₹500');
@@ -374,7 +374,7 @@ describe('simple mobile home', () => {
     }).state;
     const act = recentActivity(state, todayStr(), true);
     expect(act.isToday).toBe(false);
-    expect(act.items[0].title).toContain('Sale INV-');
+    expect(act.items[0].title).toContain('Order ORD-');
     expect(act.items[0].date).toBe('2020-01-02');
   });
 });
@@ -544,7 +544,7 @@ describe('estimates', () => {
     expect(profitLoss(state, todayStr(), todayStr())).toEqual(beforePl);
     expect(dayClosing(state, todayStr()).salesTotal).toBe(beforeClosing.salesTotal);
     expect(estimateShareText(state, estimate)).toContain('ESTIMATE');
-    expect(estimateShareText(state, estimate)).toContain('not a bill');
+    expect(estimateShareText(state, estimate)).toContain('not an order');
   });
 
   it('rate changes, expiry/age and seeded old estimate are demonstrable', () => {
@@ -610,7 +610,7 @@ describe('estimates', () => {
 });
 
 describe('edit/delete everywhere (demo logic mirrors server)', () => {
-  it('edit invoice reverses stock/due/profit exactly and keeps bill number', () => {
+  it('edit order reverses stock/due/profit exactly and keeps order number', () => {
     const { s, pid } = baseWithProduct(); // stock 10 avg 300
     const saleRes = addSale(s, {
       customerName: 'Ramesh', customerPhone: '9820011223', date: todayStr(),
@@ -636,7 +636,7 @@ describe('edit/delete everywhere (demo logic mirrors server)', () => {
     expect(profitLoss(edited, todayStr(), todayStr()).grossProfit).toBe(400);
   });
 
-  it('delete invoice restores stock/removes profit; delete purchase restores avg and blocks when sold', () => {
+  it('delete order restores stock/removes profit; delete purchase restores avg and blocks when sold', () => {
     const { s, pid } = baseWithProduct();
     const purchase = addPurchase(s, {
       supplierName: 'Patel', supplierPhone: '9811022334', date: todayStr(), billNo: 'P1',
