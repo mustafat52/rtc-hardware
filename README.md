@@ -114,7 +114,9 @@ the service-role/secret key). Without them the app shows the setup screen.
   to move them first).
   **Low stock is one shop-wide rule** — Settings → **Low stock alert qty**
   (default 10): every product warns when stock is at that qty or below.
-  Add/Edit Product has no per-product alert field. Product page shows purchase
+  Add/Edit Product has no per-product alert field and no Brand field
+  (a brand already stored from CSV import is kept and still searchable).
+  Product page shows purchase
   history, sales history, stock movements, average/last purchase price
   (owner), stock adjustment and archive (owner).
 - **Product CSV import (owner)** — **Products → Import Products (CSV)**:
@@ -125,7 +127,11 @@ the service-role/secret key). Without them the app shows the setup screen.
   categories named in the sheet; that is the only bulk path that does.
 - **Purchases** — supplier identified by **mobile number (required)**; name
   optional. An existing number auto-fills the name and shows dues; a new
-  number creates the supplier on save. Saving increases stock and updates
+  number creates the supplier on save. Each item row starts with a **Code**
+  box: type the plain product code and the product name fills automatically,
+  with the last purchase rate prefilled (blank if never purchased); or
+  search by name in the Product box. Enter flows Code → Qty → Rate → next
+  code. Saving increases stock and updates
   the weighted average purchase price. Owner can edit/delete a purchase
   (atomic stock + average recompute; delete is blocked if stock is sold).
 - **Orders** — customer identified by **mobile number

@@ -1142,6 +1142,32 @@ export function lastPurchaseRate(state: State, productId: string): number | null
   return null;
 }
 
+/**
+ * Exact product-code lookup for code-first purchase entry: the counter
+ * types the plain code they know by heart and the product name fills in.
+ * Only an exact (trimmed, case-insensitive) code of an active product
+ * matches — partial codes never guess. Codes are unique in the shop;
+ * if data ever held duplicates, no product is returned rather than
+ * silently picking one.
+ */
+export function productByExactCode(products: Product[], code: string): Product | undefined {
+  const q = code.trim().toLowerCase();
+  if (!q) return undefined;
+  const matches = products.filter((p) => !p.archived && p.code.trim().toLowerCase() === q);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/**
+ * Rate to prefill on a purchase row: the last purchase rate for that
+ * product (purchase rates are visible to owner and employee alike), or
+ * blank when the product has never been purchased — never an invented
+ * rate and never the selling price.
+ */
+export function purchaseRatePrefill(state: State, productId: string): string {
+  const last = lastPurchaseRate(state, productId);
+  return last === null ? '' : String(last);
+}
+
 // ---------- seed / empty state ----------
 
 function baseUsers(): User[] {

@@ -69,6 +69,8 @@ import {
   fmtMoney,
   hashPassword,
   lastPurchaseRate,
+  productByExactCode,
+  purchaseRatePrefill,
   partySummaries,
   profitLoss,
   recordPayment,
@@ -1455,7 +1457,7 @@ function Dashboard({
     go('purchase-new', undefined, {
       supplierName: last?.supplierName || '',
       supplierPhone: last?.supplierPhone || '',
-      items: [{ label: productLabel(product), qty: String(suggestedReorderQty(product, threshold)), rate: isOwner && last ? String(last.rate) : '' }],
+      items: [{ code: product.code, productId: product.id, label: product.name, qty: String(suggestedReorderQty(product, threshold)), rate: last ? String(last.rate) : '' }],
     });
   };
 
@@ -1905,7 +1907,9 @@ function ProductFormModal({
   const [name, setName] = useState(product?.name || '');
   const [code, setCode] = useState(product?.code || '');
   const [category, setCategory] = useState(product?.category || categories[0] || '');
-  const [brand, setBrand] = useState(product?.brand || '');
+  // No Brand field on this form (client request). A brand already stored
+  // on the product (e.g. from CSV import) is preserved untouched on edit.
+  const existingBrand = product?.brand || '';
   const [unit, setUnit] = useState(product?.unit || 'pcs');
   const [sellingPrice, setSellingPrice] = useState(product ? String(product.sellingPrice) : '');
   const [openingStock, setOpeningStock] = useState(product ? String(product.openingStock) : '0');
@@ -1938,7 +1942,7 @@ function ProductFormModal({
               name: name.trim(),
               code: code.trim(),
               category: effectiveCategory,
-              brand: brand.trim(),
+              brand: existingBrand,
               unit,
               sellingPrice: num(sellingPrice),
             });
@@ -1947,7 +1951,7 @@ function ProductFormModal({
               name: name.trim(),
               code: code.trim(),
               category: effectiveCategory,
-              brand: brand.trim(),
+              brand: existingBrand,
               unit,
               sellingPrice: num(sellingPrice),
               openingStock: num(openingStock),
@@ -1961,7 +1965,7 @@ function ProductFormModal({
               name: name.trim(),
               code: code.trim(),
               category: effectiveCategory,
-              brand: brand.trim(),
+              brand: existingBrand,
               unit,
               sellingPrice: num(sellingPrice),
             }),
@@ -1972,7 +1976,7 @@ function ProductFormModal({
               name: name.trim(),
               code: code.trim(),
               category: effectiveCategory,
-              brand: brand.trim(),
+              brand: existingBrand,
               unit,
               sellingPrice: num(sellingPrice),
               openingStock: num(openingStock),
@@ -2015,9 +2019,6 @@ function ProductFormModal({
                 ? <option value="">No categories</option>
                 : categories.map((c) => <option key={c} value={c}>{c}</option>)}
             </select>
-          </Field>
-          <Field label="Brand">
-            <input className="input" value={brand} onChange={(e) => setBrand(e.target.value)} placeholder="e.g. Supreme" />
           </Field>
           <Field label="Unit">
             <select className="input" value={unit} onChange={(e) => setUnit(e.target.value)}>
@@ -2651,9 +2652,11 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       supplierName: last?.supplierName || '',
       supplierPhone: last?.supplierPhone || '',
       items: [{
-        label: productLabel(product),
+        code: product.code,
+        productId: product.id,
+        label: product.name,
         qty: String(suggestedReorderQty(product, lowStockThreshold(state))),
-        rate: isOwner && last ? String(last.rate) : '',
+        rate: last ? String(last.rate) : '',
       }],
     });
   };
@@ -2825,6 +2828,10 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
 // ---------------------------------------------------------------- shared bill pieces
 
 interface ItemRow {
+  /** Purchase rows: the plain product code typed/known by heart. */
+  code?: string;
+  /** Set once a product is picked (by code or from the search list). */
+  productId?: string;
   label: string;
   qty: string;
   rate: string;
@@ -2842,6 +2849,38 @@ function resolveProduct(state: State, label: string): Product | undefined {
   if (byCode.length === 1) return byCode[0];
   const byName = active.filter((p) => p.name.trim().toLowerCase() === q);
   return byName.length === 1 ? byName[0] : undefined;
+}
+
+/** The product a bill row currently points at, however it was picked. */
+function resolveRowProduct(state: State, row: ItemRow): Product | undefined {
+  if (row.productId) {
+    const byId = state.products.find((p) => p.id === row.productId && !p.archived);
+    if (byId) return byId;
+  }
+  if (row.code?.trim()) {
+    const byCode = productByExactCode(state.products, row.code);
+    if (byCode) return byCode;
+  }
+  return resolveProduct(state, row.label);
+}
+
+/**
+ * Purchase rows always carry code + productId + plain name, so edit /
+ * repeat / reorder / old drafts open with the Code box and the filled
+ * product name side by side.
+ */
+function normalizePurchaseRows(state: State, rows: ItemRow[]): ItemRow[] {
+  return rows.map((row) => {
+    const product = resolveRowProduct(state, row);
+    if (!product) return { code: row.code || '', label: row.label, qty: row.qty, rate: row.rate };
+    return {
+      code: product.code,
+      productId: product.id,
+      label: product.name,
+      qty: row.qty,
+      rate: row.rate,
+    };
+  });
 }
 
 export interface BillPrefill {
@@ -2865,7 +2904,7 @@ export interface BillPrefill {
 }
 
 function ProductPicker({
-  ctx, mode, value, onPick, onType, autoFocus, inputId, onEnterEmpty, onAdvance,
+  ctx, mode, value, onPick, onType, autoFocus, inputId, onEnterEmpty, onAdvance, placeholder,
 }: {
   ctx: Ctx;
   mode: 'purchase' | 'sale';
@@ -2876,6 +2915,7 @@ function ProductPicker({
   inputId: string;
   onEnterEmpty?: () => void;
   onAdvance?: () => void;
+  placeholder?: string;
 }) {
   const { state, isOwner } = ctx;
   const [open, setOpen] = useState(false);
@@ -2915,7 +2955,7 @@ function ProductPicker({
           }
           else if (e.key === 'Escape') setOpen(false);
         }}
-        placeholder="Type product code or name…"
+        placeholder={placeholder || 'Type product code or name…'}
         autoComplete="off"
         aria-label="Product"
       />
@@ -2938,9 +2978,13 @@ function ProductPicker({
               <span className="picker-price">
                 {mode === 'sale'
                   ? fmtMoney(prod.sellingPrice)
-                  : isOwner && prod.avgCost > 0
-                    ? <span className="muted small">avg {fmtMoney(prod.avgCost)}</span>
-                    : ''}
+                  : (() => {
+                      const last = lastPurchaseRate(state, prod.id);
+                      if (last !== null) return <span className="muted small">last {fmtMoney(last)}</span>;
+                      return isOwner && prod.avgCost > 0
+                        ? <span className="muted small">avg {fmtMoney(prod.avgCost)}</span>
+                        : '';
+                    })()}
               </span>
             </button>
           ))}
@@ -2970,14 +3014,14 @@ function ItemRows({
   estimateMode?: boolean;
   originalQtyByProduct?: Record<string, number>;
 }) {
-  const { state, isOwner } = ctx;
+  const { state } = ctx;
+  const isPurchase = mode === 'purchase';
 
   const defaultRateFor = (product: Product): string => {
     if (mode === 'sale') return String(product.sellingPrice);
-    if (!isOwner) return ''; // employee types rate from supplier bill; no cost history shown
-    const last = lastPurchaseRate(state, product.id);
-    if (last !== null) return String(last);
-    return product.avgCost > 0 ? String(product.avgCost) : '';
+    // Last purchase rate for owner and employee alike (purchase rates are
+    // visible to both); blank when never purchased — never invented.
+    return purchaseRatePrefill(state, product.id);
   };
 
   const focusQty = (i: number) => {
@@ -2989,9 +3033,42 @@ function ItemRows({
 
   const pickProduct = (i: number, product: Product) => {
     setRows(rows.map((r, idx) => (idx === i
-      ? { label: productLabel(product), qty: r.qty || '1', rate: defaultRateFor(product) }
+      ? {
+          code: product.code,
+          productId: product.id,
+          label: isPurchase ? product.name : productLabel(product),
+          qty: r.qty || '1',
+          rate: defaultRateFor(product),
+        }
       : r)));
     focusQty(i);
+  };
+
+  // Purchase Code box: exact code fills the product name + last rate at
+  // once. Anything else clears the stale pick and keeps the typed code,
+  // so the row can say plainly that no product has that code.
+  const onCodeType = (i: number, code: string) => {
+    const product = productByExactCode(state.products, code);
+    setRows(rows.map((r, idx) => {
+      if (idx !== i) return r;
+      if (product) {
+        return {
+          code,
+          productId: product.id,
+          label: product.name,
+          qty: r.qty || '1',
+          rate: defaultRateFor(product),
+        };
+      }
+      return { code, productId: undefined, label: '', qty: r.qty, rate: '' };
+    }));
+  };
+
+  const focusProductSearch = (i: number) => {
+    window.setTimeout(() => {
+      const el = document.getElementById(`item-product-${mode}-${i}`);
+      if (el) focusEnterField(el);
+    }, 40);
   };
 
   const focusDiscount = () => {
@@ -3010,9 +3087,12 @@ function ItemRows({
   };
 
   const addRow = (focus = true) => {
-    setRows([...rows, { label: '', qty: '', rate: '' }]);
+    setRows([...rows, { code: '', label: '', qty: '', rate: '' }]);
     if (focus) {
-      window.setTimeout(() => document.getElementById(`item-product-${mode}-${rows.length}`)?.focus(), 60);
+      // Purchase entry starts at the next row's Code box; orders at the
+      // product code/name box, as before.
+      const nextId = isPurchase ? `item-code-${mode}-${rows.length}` : `item-product-${mode}-${rows.length}`;
+      window.setTimeout(() => document.getElementById(nextId)?.focus(), 60);
     }
   };
 
@@ -3020,28 +3100,63 @@ function ItemRows({
     <div>
       <div className="item-rows">
         {rows.map((row, i) => {
-          const product = resolveProduct(state, row.label);
+          const product = resolveRowProduct(state, row);
           const amount = round2(num(row.qty) * num(row.rate));
           const aggregateQty = product
-            ? rows.reduce((sum, r) => sum + (resolveProduct(state, r.label)?.id === product.id ? num(r.qty) : 0), 0)
+            ? rows.reduce((sum, r) => sum + (resolveRowProduct(state, r)?.id === product.id ? num(r.qty) : 0), 0)
             : 0;
+          const duplicateRow = product
+            ? rows.findIndex((r, idx) => idx !== i && resolveRowProduct(state, r)?.id === product.id)
+            : -1;
+          const unknownCode = isPurchase && !!row.code?.trim() && !product;
           const availableStock = product
             ? product.stock + (originalQtyByProduct?.[product.id] || 0)
             : 0;
           const overStock = mode === 'sale' && !estimateMode && product && aggregateQty > availableStock;
           const estimateOverStock = mode === 'sale' && estimateMode && product && aggregateQty > availableStock;
           return (
-            <div className="item-row" key={i}>
+            <div className={`item-row${isPurchase ? ' purchase-row' : ''}`} key={i}>
+              {isPurchase && (
+                <div className="field item-code">
+                  <label>Code</label>
+                  <input
+                    id={`item-code-${mode}-${i}`}
+                    className="input input-lg" type="text" inputMode="numeric" autoComplete="off"
+                    value={row.code || ''}
+                    onChange={(e) => onCodeType(i, e.target.value)}
+                    placeholder="e.g. 101"
+                    aria-label={`Product code ${i + 1}`}
+                    data-enter-custom
+                    onKeyDown={(e) => {
+                      if (e.key !== 'Enter') return;
+                      e.preventDefault();
+                      if (e.ctrlKey || e.metaKey) {
+                        const scope = e.currentTarget.closest('form, [data-enter-scope]');
+                        if (scope) submitEnterScope(scope);
+                      } else if (e.shiftKey) enterNavStep(e.currentTarget, -1);
+                      else if (!row.code?.trim() && !row.label.trim()) focusDiscount();
+                      else if (product) focusQty(i);
+                      else focusProductSearch(i);
+                    }}
+                  />
+                  <span className="item-helper">
+                    {unknownCode && (
+                      <span className="field-error">No product with code {row.code!.trim()}. Search by name →</span>
+                    )}
+                  </span>
+                </div>
+              )}
               <div className="field item-product">
                 <label>Product {i + 1}</label>
                 <ProductPicker
                   ctx={ctx} mode={mode} value={row.label}
                   inputId={`item-product-${mode}-${i}`}
-                  autoFocus={autoFocusFirst && i === 0}
+                  autoFocus={autoFocusFirst && i === 0 && !isPurchase}
                   onPick={(prod) => pickProduct(i, prod)}
-                  onType={(label) => update(i, { label })}
+                  onType={(label) => update(i, isPurchase ? { label, code: '', productId: undefined } : { label, productId: undefined })}
                   onEnterEmpty={focusDiscount}
                   onAdvance={() => focusQty(i)}
+                  placeholder={isPurchase ? 'Search product name…' : undefined}
                 />
                 <span className="item-helper">
                   {product && !overStock && !estimateOverStock && (
@@ -3056,6 +3171,9 @@ function ItemRows({
                   )}
                   {overStock && (
                     <span className="field-error">Only {availableStock} {product!.unit} available in total — reduce qty.</span>
+                  )}
+                  {product && duplicateRow >= 0 && !overStock && !estimateOverStock && (
+                    <span className="field-helper">Same product is already in row {duplicateRow + 1}.</span>
                   )}
                   {row.label && !product && <span className="field-error">Pick a product from the list above.</span>}
                 </span>
@@ -3086,7 +3204,7 @@ function ItemRows({
                       const scope = e.currentTarget.closest('form, [data-enter-scope]');
                       if (scope) submitEnterScope(scope);
                     } else if (e.shiftKey) enterNavStep(e.currentTarget, -1);
-                    else if (row.label.trim()) addRow();
+                    else if (row.label.trim() || row.code?.trim()) addRow();
                     else focusDiscount();
                   } : undefined}
                 />
@@ -3097,7 +3215,7 @@ function ItemRows({
               </div>
               <button
                 type="button" className="remove-btn" aria-label="Remove item"
-                onClick={() => setRows(rows.length > 1 ? rows.filter((_, idx) => idx !== i) : [{ label: '', qty: '', rate: '' }])}
+                onClick={() => setRows(rows.length > 1 ? rows.filter((_, idx) => idx !== i) : [{ code: '', label: '', qty: '', rate: '' }])}
               >
                 ✕
               </button>
@@ -3108,17 +3226,25 @@ function ItemRows({
       <button type="button" className="btn secondary" onClick={() => addRow()}>
         + Add Item
       </button>
-      <span className="muted small" style={{ marginLeft: 10 }}>Enter moves to the next field. Rate + Enter adds the next item; Enter on an empty item goes to Discount.</span>
+      <span className="muted small" style={{ marginLeft: 10 }}>
+        {isPurchase
+          ? 'Type the product code — name and last rate fill automatically. Enter: Code → Qty → Rate → next code; Enter on an empty code goes to Discount.'
+          : 'Enter moves to the next field. Rate + Enter adds the next item; Enter on an empty item goes to Discount.'}
+      </span>
     </div>
   );
 }
 
 function rowsToItems(ctx: Ctx, rows: ItemRow[]): { productId: string; qty: number; rate: number }[] {
-  const filled = rows.filter((r) => r.label.trim() || r.qty || r.rate);
+  const filled = rows.filter((r) => r.code?.trim() || r.label.trim() || r.qty || r.rate);
   if (filled.length === 0) throw new Error('Add at least one item');
   return filled.map((r) => {
-    const product = resolveProduct(ctx.state, r.label);
-    if (!product) throw new Error(`Select a product from the list (you typed "${r.label}")`);
+    const product = resolveRowProduct(ctx.state, r);
+    if (!product) {
+      throw new Error(r.code?.trim() && !r.label.trim()
+        ? `No product with code ${r.code.trim()}. Search by name or remove that row.`
+        : `Select a product from the list (you typed "${r.label}")`);
+    }
     if (!isValidNumberText(r.qty) || !(num(r.qty) > 0)) throw new Error(`Enter qty more than 0 for ${product.name}`);
     if (!isValidNumberText(r.rate) || num(r.rate) < 0) throw new Error(`Enter a valid rate for ${product.name}`);
     return { productId: product.id, qty: num(r.qty), rate: num(r.rate) };
@@ -3453,8 +3579,11 @@ function PurchaseNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
   const editPurchase = prefill?.editPurchaseId
     ? state.purchases.find((x) => x.id === prefill.editPurchaseId)
     : undefined;
-  const [rows, setRows] = useState<ItemRow[]>(
-    prefill?.items?.length ? prefill.items : draft?.rows?.length ? draft.rows : [{ label: '', qty: '', rate: '' }],
+  const [rows, setRows] = useState<ItemRow[]>(() =>
+    normalizePurchaseRows(
+      state,
+      prefill?.items?.length ? prefill.items : draft?.rows?.length ? draft.rows : [{ code: '', label: '', qty: '', rate: '' }],
+    ),
   );
   const [discount, setDiscount] = useState(prefill?.discount || draft?.discount || '');
   const [paid, setPaid] = useState(prefill?.paid || draft?.paid || '');
@@ -3646,7 +3775,7 @@ function PurchaseDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       paymentMode: purchase.paymentMode,
       items: purchase.items.map((it) => {
         const prod = state.products.find((x) => x.id === it.productId);
-        return { label: prod ? productLabel(prod) : it.productName, qty: String(it.qty), rate: String(it.rate) };
+        return { code: prod?.code || '', productId: prod?.id, label: prod ? prod.name : it.productName, qty: String(it.qty), rate: String(it.rate) };
       }),
       discount: purchase.discount ? String(purchase.discount) : '',
     } satisfies BillPrefill);
@@ -3658,7 +3787,7 @@ function PurchaseDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       supplierPhone: supplier?.phone || '',
       items: purchase.items.map((it) => {
         const prod = state.products.find((x) => x.id === it.productId);
-        return { label: prod ? productLabel(prod) : it.productName, qty: String(it.qty), rate: isOwner ? String(it.rate) : '' };
+        return { code: prod?.code || '', productId: prod?.id, label: prod ? prod.name : it.productName, qty: String(it.qty), rate: String(it.rate) };
       }),
       discount: purchase.discount ? String(purchase.discount) : '',
     } satisfies BillPrefill);
@@ -4210,7 +4339,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
     setPriceBasis(basis);
     if (!convertEstimate) return;
     setRows(rows.map((r) => {
-      const product = resolveProduct(state, r.label);
+      const product = resolveRowProduct(state, r);
       if (!product) return r;
       const change = rateChanges.find((c) => c.productId === product.id);
       if (!change) return r;
@@ -4240,14 +4369,14 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
   /** Tap-to-add: increments qty if the product is already on the bill. */
   const tapAdd = (product: Product): number => {
     const label = productLabel(product);
-    const existing = rows.findIndex((r) => resolveProduct(state, r.label)?.id === product.id);
+    const existing = rows.findIndex((r) => resolveRowProduct(state, r)?.id === product.id);
     if (existing >= 0) {
       setRows(rows.map((r, i) => (i === existing ? { ...r, qty: String(num(r.qty) + 1) } : r)));
       setError('');
       return existing;
     }
     const emptyIdx = rows.findIndex((r) => !r.label.trim());
-    const newRow = { label, qty: '1', rate: String(product.sellingPrice) };
+    const newRow = { code: product.code, productId: product.id, label, qty: '1', rate: String(product.sellingPrice) };
     setRows(emptyIdx >= 0 ? rows.map((r, i) => (i === emptyIdx ? newRow : r)) : [...rows, newRow]);
     setError('');
     return emptyIdx >= 0 ? emptyIdx : rows.length;

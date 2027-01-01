@@ -1082,3 +1082,31 @@ button.simple-row:active { background: #faf8f1; }
   .order-doc.receipt-80mm { width: 72mm; max-width: 72mm; }
   .order-doc.receipt-58mm { width: 48mm; max-width: 48mm; }
 }
+
+/* ================= purchase rows: Code box first =================
+   New/Edit Purchase rows carry a Code field before the product name:
+   typing the plain code fills name + last rate. Same label baseline,
+   control height and reserved helper slot as order rows. */
+.item-row.purchase-row {
+  grid-template-columns: 112px minmax(200px, 1fr) 158px 138px 112px 44px;
+}
+@media (max-width: 899px) {
+  .item-row.purchase-row {
+    grid-template-columns: 0.78fr 1.22fr;
+    grid-template-areas:
+      "code product"
+      "qty rate"
+      "amount amount";
+    column-gap: 10px; row-gap: 12px;
+  }
+  .item-row.purchase-row .item-code { grid-area: code; }
+  .item-row.purchase-row .item-product { grid-area: product; }
+  .item-row.purchase-row .item-qty { grid-area: qty; }
+  .item-row.purchase-row .item-rate { grid-area: rate; }
+  .item-row.purchase-row .item-amount {
+    grid-area: amount;
+    flex-direction: row; align-items: center; justify-content: space-between;
+  }
+  .item-row.purchase-row .item-amount-label { text-align: left; }
+  .item-row.purchase-row .item-amount-value { height: auto; }
+}
