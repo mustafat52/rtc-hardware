@@ -188,7 +188,9 @@ the service-role/secret key). Without them the app shows the setup screen.
 
 Employees can make orders, estimates and purchases, add/view expenses,
 pick an existing category while adding products (only the owner can add
-categories, in Manage Categories), and see stock quantities and
+categories, in Manage Categories), enter the opening stock price per
+piece while adding a product (stored for the owner's average cost;
+the employee cannot read it back), and see stock quantities and
 selling prices and purchase rates. Employees cannot see average cost price, stock value,
 profit, reports, users or settings, and cannot delete anything or edit
 bills/parties/categories/payments. This is enforced by the database as

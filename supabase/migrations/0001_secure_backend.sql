@@ -784,8 +784,10 @@ begin
   ) then
     raise exception 'Product code % is already used by another product. Use a different code.', trim(p_code);
   end if;
-  -- Employees never set cost data, even if the client sends it.
-  if v_me.role <> 'owner' then v_cost := 0; end if;
+  -- Opening stock price per piece is entered by whoever adds the
+  -- product (owner or employee) and stored in the owner-only
+  -- product_costs table. The employee can write it here on create
+  -- but still cannot read average cost / profit / stock value back.
 
   -- Existing categories only (see ensure_product_category trigger):
   -- Add Product picks from the list; it never creates a category.

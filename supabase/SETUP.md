@@ -60,6 +60,13 @@ DEEP PAINTS, AQ, BIRLA, BRUSH); fresh 0001 already contains them.
 > **Manage Categories** (owner only) and Add/Edit Product can no
 > longer create a category — the employee login cannot create
 > categories at all. Fresh 0001 already contains this — skip 0006.
+> If 0001 was run before the employee opening-price update, also run
+> `supabase/migrations/0007_employee_opening_stock_price.sql` once
+> (after 0003, 0004, 0005 and 0006): the employee Add Product form
+> gets the **Opening stock price per piece** field and the price
+> typed is stored for the owner's average cost / stock value (the
+> employee still cannot read average cost, profit or stock value).
+> Fresh 0001 already contains this — skip 0007.
 
 This creates every table with Row Level Security, owner-only cost tables,
 and the server functions that calculate stock, average price, dues and

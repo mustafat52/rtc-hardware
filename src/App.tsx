@@ -1932,7 +1932,7 @@ function ProductFormModal({
       return setError(`Product code ${code.trim()} is already used. Use a different code.`);
     }
     if (!product && (!isValidNumberText(openingStock) || num(openingStock) < 0)) return setError('Opening stock cannot be negative');
-    if (!product && isOwner && (!isValidNumberText(openingCost) || num(openingCost) < 0)) return setError('Opening cost cannot be negative');
+    if (!product && (!isValidNumberText(openingCost) || num(openingCost) < 0)) return setError('Opening stock price cannot be negative');
     setError('');
     try {
       await save.run(async () => {
@@ -1955,7 +1955,7 @@ function ProductFormModal({
               unit,
               sellingPrice: num(sellingPrice),
               openingStock: num(openingStock),
-              openingCost: isOwner ? num(openingCost) : 0,
+              openingCost: num(openingCost),
             }, requestId.current);
           }
           await refresh();
@@ -1980,7 +1980,7 @@ function ProductFormModal({
               unit,
               sellingPrice: num(sellingPrice),
               openingStock: num(openingStock),
-              openingCost: isOwner ? num(openingCost) : 0,
+              openingCost: num(openingCost),
             }),
           );
         }
@@ -2036,11 +2036,9 @@ function ProductFormModal({
                   <span className="input-suffix">{unit}</span>
                 </span>
               </Field>
-              {isOwner && (
-                <Field label="Opening cost per unit" hint="what you paid">
-                  <MoneyInput value={openingCost} onChange={setOpeningCost} ariaLabel="Opening cost per unit" />
-                </Field>
-              )}
+              <Field label="Opening stock price per piece" hint="what you paid per piece">
+                <MoneyInput value={openingCost} onChange={setOpeningCost} ariaLabel="Opening stock price per piece" />
+              </Field>
             </>
           )}
         </div>
@@ -2142,8 +2140,10 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
           return (
             <button key={p.id} className="product-card" onClick={() => go('product', p.id)}>
               <div className="p-name">{p.name}</div>
-              <div className="p-meta">{[p.code, p.brand, p.category].filter(Boolean).join(' · ')}</div>
+              <div className="p-meta">{[p.brand, p.category].filter(Boolean).join(' · ')}</div>
               <div className="p-rows">
+                <span className="k">Code</span>
+                <span className="v">{p.code ? p.code : 'No code'}</span>
                 <span className="k">Stock</span>
                 <span className="v">{p.stock} {p.unit}</span>
                 <span className="k">Selling price</span>
@@ -2667,7 +2667,10 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       <div className="page-head">
         <div>
           <h1>{product.name}</h1>
-          <div className="sub">{[product.code, product.brand, product.category].filter(Boolean).join(' · ')}</div>
+          <div className="sub">
+            <span className={`badge ${product.code ? 'green' : 'amber'}`}>{product.code ? `Code ${product.code}` : 'No code'}</span>
+            {' '}{[product.brand, product.category].filter(Boolean).join(' · ')}
+          </div>
         </div>
         <div className="btn-row">
           {isLowStock(product, lowStockThreshold(state)) && (
@@ -2971,7 +2974,7 @@ function ProductPicker({
               <span className="picker-main">
                 <span className="strong">{prod.name}</span>
                 <span className="muted small">
-                  {prod.code ? `${prod.code} · ` : ''}Stock {prod.stock} {prod.unit}
+                  {prod.code ? `Code ${prod.code} · ` : 'No code · '}Stock {prod.stock} {prod.unit}
                   {mode === 'sale' && prod.stock <= 0 ? ' · Out of stock' : ''}
                 </span>
               </span>
