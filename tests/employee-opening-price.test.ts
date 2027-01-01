@@ -71,18 +71,24 @@ describe('employee opening stock price', () => {
     expect(ownerState.products[0].stock * ownerState.products[0].avgCost).toBe(2500);
   });
 
-  it('form shows the field to both roles on Add, never on Edit', () => {
-    expect(appSource).toContain('label="Opening stock price per piece"');
+  it('form shows the field to both roles on Add; on Edit owner only', () => {
+    expect(appSource).toContain('label="Opening stock price / pc"');
     expect(appSource).toContain('ariaLabel="Opening stock price per piece"');
-    // Not owner-gated, and the typed value is sent for both roles.
+    // Add: not owner-gated, and the typed value is sent for both roles.
     expect(appSource).not.toContain('openingCost: isOwner ? num(openingCost) : 0');
     expect(appSource).not.toContain('!product && isOwner && (!isValidNumberText(openingCost)');
-    expect(appSource.match(/openingCost: num\(openingCost\)/g)).toHaveLength(2);
-    // Opening fields live inside the create-only block.
+    // Add (backend + local) plus owner-edit change paths.
+    expect(appSource.match(/openingCost: num\(openingCost\)/g)).toHaveLength(3);
+    // First field lives inside the create block (both roles); the
+    // second inside the owner-only edit block.
     const createBlock = appSource.indexOf('{!product && (');
-    const field = appSource.indexOf('label="Opening stock price per piece"');
+    const field = appSource.indexOf('label="Opening stock price / pc"');
     expect(createBlock).toBeGreaterThan(-1);
     expect(field).toBeGreaterThan(createBlock);
+    const editBlock = appSource.indexOf('{product && isOwner && (');
+    const editField = appSource.indexOf('label="Opening stock price / pc"', field + 1);
+    expect(editBlock).toBeGreaterThan(field);
+    expect(editField).toBeGreaterThan(editBlock);
   });
 
   it('SQL: create_product no longer zeroes employee cost; cost table stays owner-only', () => {

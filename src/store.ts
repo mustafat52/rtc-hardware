@@ -601,6 +601,46 @@ export function updateProduct(
   return s;
 }
 
+/**
+ * Owner correction of the opening stock price per piece.
+ *
+ * Average is recomputed from the opening baseline plus every active
+ * purchase: (openingQty × newOpeningPrice + Σ purchase qty × rate) /
+ * (openingQty + Σ purchase qty). Sales and stock adjustments do not
+ * enter the formula, and past orders keep their cost snapshots, so
+ * old profit figures are never rewritten. With no purchases the
+ * average is simply the new opening price. Stock qty is untouched;
+ * stock value follows from current stock × new average.
+ */
+export function editOpeningCost(state: State, id: string, newOpeningCost: number): State {
+  const cleanCost = assertNonNegative(newOpeningCost, 'Opening stock price');
+  const existing = state.products.find((x) => x.id === id);
+  if (!existing) throw new Error('Product not found');
+  const s = clone(state);
+  const p = s.products.find((x) => x.id === id)!;
+  const oldCost = p.openingCost;
+  p.openingCost = round2(cleanCost);
+  let qty = p.openingStock;
+  let value = p.openingStock * p.openingCost;
+  for (const purchase of s.purchases) {
+    if (purchase.status !== 'active') continue;
+    for (const it of purchase.items) {
+      if (it.productId === p.id) {
+        qty += it.qty;
+        value += it.qty * it.rate;
+      }
+    }
+  }
+  p.avgCost = qty > 0 ? round2(value / qty) : p.openingCost;
+  if (round2(oldCost) !== p.openingCost) {
+    // Audit entry with qty 0 (stock itself does not move). The new
+    // price rides in the movement rate, which is owner-only in the
+    // backend (movement_rates), so the employee never sees the amount.
+    addMovement(s, p, todayStr(), 'adjustment', 0, p.openingCost, 'Opening stock price changed');
+  }
+  return s;
+}
+
 /** Archive (never hard-delete) so purchase/sale history stays intact. */
 export function archiveProduct(state: State, id: string): State {
   return updateProduct(state, id, { archived: true });

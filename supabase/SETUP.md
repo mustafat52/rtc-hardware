@@ -67,6 +67,13 @@ DEEP PAINTS, AQ, BIRLA, BRUSH); fresh 0001 already contains them.
 > typed is stored for the owner's average cost / stock value (the
 > employee still cannot read average cost, profit or stock value).
 > Fresh 0001 already contains this — skip 0007.
+> If 0001 was run before the edit-opening-price update, also run
+> `supabase/migrations/0008_edit_opening_stock_price.sql` once
+> (after 0003, 0004, 0005, 0006 and 0007): the owner Edit Product
+> form can correct the **Opening stock price per piece**, and the
+> average price / stock value recompute on the server (past orders
+> keep their cost snapshot; employee login is rejected).
+> Fresh 0001 already contains this — skip 0008.
 
 This creates every table with Row Level Security, owner-only cost tables,
 and the server functions that calculate stock, average price, dues and

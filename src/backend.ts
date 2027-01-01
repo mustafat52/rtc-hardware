@@ -93,6 +93,9 @@ export function plainError(err: unknown): string {
   if (/foreign key|violates.*constraint|duplicate key|invalid input|syntax error|column .* does not exist|relation .* does not exist/i.test(msg)) {
     return 'This could not be saved because it conflicts with existing shop data. Refresh and check before trying again.';
   }
+  if (/update_opening_cost/i.test(msg) && /does not exist|not found|schema cache/i.test(msg)) {
+    return 'Opening price edit is not set up in the database yet. Run migration 0008 in Supabase, then try again.';
+  }
   if (/functions.*not found|failed to send a request to the edge function/i.test(msg)) {
     return 'Employee login setup is incomplete: the manage-employee function is not deployed yet. See supabase/SETUP.md.';
   }
@@ -466,6 +469,8 @@ export interface BackendApi {
   updateProduct(id: string, patch: {
     name: string; code: string; category: string; brand: string; unit: string;
     sellingPrice: number;
+    /** Owner-only opening-price correction; omit when unchanged. */
+    openingCost?: number;
   }): Promise<void>;
   archiveProduct(id: string): Promise<void>;
   adjustStock(productId: string, delta: number, reason: string): Promise<void>;
@@ -700,6 +705,15 @@ export function createBackend(config: BackendConfig): BackendApi {
     },
 
     async updateProduct(id, patch) {
+      // Opening-price correction first, through the owner-only RPC
+      // (recomputes average server-side). If migration 0008 has not
+      // run yet this fails before anything else is saved, with a
+      // plain message instead of a half-saved edit.
+      if (patch.openingCost !== undefined) {
+        await rpc('update_opening_cost', {
+          p_product_id: id, p_opening_cost: patch.openingCost,
+        });
+      }
       const { data, error } = await client
         .from('products')
         .update({

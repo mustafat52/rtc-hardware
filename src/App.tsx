@@ -64,6 +64,7 @@ import {
   clone,
   daysAgoStr,
   deleteExpense,
+  editOpeningCost,
   emptyState,
   fmtDate,
   fmtMoney,
@@ -1932,7 +1933,9 @@ function ProductFormModal({
       return setError(`Product code ${code.trim()} is already used. Use a different code.`);
     }
     if (!product && (!isValidNumberText(openingStock) || num(openingStock) < 0)) return setError('Opening stock cannot be negative');
-    if (!product && (!isValidNumberText(openingCost) || num(openingCost) < 0)) return setError('Opening stock price cannot be negative');
+    // Opening price: entered by both roles on Add; on Edit only the
+    // owner sees (and can correct) it. Blank means ₹0, as on Add.
+    if ((!product || isOwner) && (!isValidNumberText(openingCost) || num(openingCost) < 0)) return setError('Opening stock price cannot be negative');
     setError('');
     try {
       await save.run(async () => {
@@ -1945,6 +1948,11 @@ function ProductFormModal({
               brand: existingBrand,
               unit,
               sellingPrice: num(sellingPrice),
+              // Only a real change goes to the owner-only RPC, so a
+              // plain name/price edit never touches average cost.
+              ...(isOwner && num(openingCost) !== product.openingCost
+                ? { openingCost: num(openingCost) }
+                : {}),
             });
           } else {
             await backend.createProduct({
@@ -1960,16 +1968,18 @@ function ProductFormModal({
           }
           await refresh();
         } else if (product) {
-          setState(
-            updateProduct(state, product.id, {
-              name: name.trim(),
-              code: code.trim(),
-              category: effectiveCategory,
-              brand: existingBrand,
-              unit,
-              sellingPrice: num(sellingPrice),
-            }),
-          );
+          let next = updateProduct(state, product.id, {
+            name: name.trim(),
+            code: code.trim(),
+            category: effectiveCategory,
+            brand: existingBrand,
+            unit,
+            sellingPrice: num(sellingPrice),
+          });
+          if (isOwner && num(openingCost) !== product.openingCost) {
+            next = editOpeningCost(next, product.id, num(openingCost));
+          }
+          setState(next);
         } else {
           setState(
             addProduct(state, {
@@ -2030,15 +2040,34 @@ function ProductFormModal({
           </Field>
           {!product && (
             <>
-              <Field label="Opening stock qty" hint="stock already in shop">
-                <span className="input-wrap">
-                  <input className="input has-suffix" type="number" min="0" step="any" inputMode="decimal" value={openingStock} onChange={(e) => setOpeningStock(e.target.value)} />
-                  <span className="input-suffix">{unit}</span>
-                </span>
-              </Field>
-              <Field label="Opening stock price per piece" hint="what you paid per piece">
-                <MoneyInput value={openingCost} onChange={setOpeningCost} ariaLabel="Opening stock price per piece" />
-              </Field>
+              <div className="opening-row span2">
+                <Field label="Opening stock qty">
+                  <span className="input-wrap">
+                    <input className="input has-suffix" type="number" min="0" step="any" inputMode="decimal" value={openingStock} onChange={(e) => setOpeningStock(e.target.value)} aria-label="Opening stock qty" />
+                    <span className="input-suffix">{unit}</span>
+                  </span>
+                </Field>
+                <Field label="Opening stock price / pc">
+                  <MoneyInput value={openingCost} onChange={setOpeningCost} ariaLabel="Opening stock price per piece" />
+                </Field>
+              </div>
+              <p className="field-helper opening-hint span2">Stock already in shop, at what you paid per piece.</p>
+            </>
+          )}
+          {product && isOwner && (
+            <>
+              <div className="opening-row span2">
+                <Field label="Opening stock qty">
+                  <span className="input-wrap">
+                    <input className="input has-suffix" type="number" value={product.openingStock} readOnly aria-label="Opening stock qty" />
+                    <span className="input-suffix">{unit}</span>
+                  </span>
+                </Field>
+                <Field label="Opening stock price / pc">
+                  <MoneyInput value={openingCost} onChange={setOpeningCost} ariaLabel="Opening stock price per piece" />
+                </Field>
+              </div>
+              <p className="field-helper opening-hint span2">Opening qty was entered when the product was added. Changing this updates average price and stock value. Past orders stay as they were.</p>
             </>
           )}
         </div>

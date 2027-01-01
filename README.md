@@ -207,6 +207,12 @@ described above.
   original cost snapshot for products already on the bill.
 - **Net profit** = gross profit (sales − cost of goods sold) − expenses.
 - **Stock value** = current stock × average purchase price.
+- **Editing the opening stock price** (owner, Edit Product) recomputes
+  the average from opening stock plus all active purchases:
+  (opening qty × new opening price + Σ purchase qty × rate) ÷
+  (opening qty + Σ purchase qty). Past orders keep their cost
+  snapshot, so old profit does not change. The employee login has no
+  opening-price field on Edit Product and is rejected by the server.
 
 ## Data, backup and honest limits
 
