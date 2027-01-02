@@ -504,19 +504,22 @@ describe('owner changes: phone identity, codes, categories, CSV import', () => {
     ].join('\n');
     const rows = parseProductCsv(csv);
     expect(rows).toHaveLength(5);
-    expect(rows[2].error).toMatch(/name/i);
-    expect(rows[3].error).toMatch(/selling price/i);
+    // No column is compulsory: blank name and ₹0 price import as blank.
+    expect(rows[2].error).toBeUndefined();
+    expect(rows[2].name).toBe('');
+    expect(rows[3].error).toBeUndefined();
+    expect(rows[3].sellingPrice).toBe(0);
 
     const skipped = importProducts(s, rows, 'skip');
-    expect(skipped.summary.added).toBe(1);
+    expect(skipped.summary.added).toBe(3);
     expect(skipped.summary.updated).toBe(0);
     expect(skipped.summary.skipped).toBe(1);
-    expect(skipped.summary.errors.length).toBeGreaterThanOrEqual(3);
+    expect(skipped.summary.errors.length).toBe(1); // only the duplicate code
     expect(skipped.state.products.find((p) => p.code === '201')?.stock).toBe(12);
     expect(skipped.state.products.find((p) => p.code === 'CEM-50')?.sellingPrice).toBe(420);
 
     const updated = importProducts(s, rows, 'update');
-    expect(updated.summary.added).toBe(1);
+    expect(updated.summary.added).toBe(3);
     expect(updated.summary.updated).toBe(1);
     const cement = updated.state.products.find((p) => p.code === 'CEM-50')!;
     expect(cement.name).toBe('Cement Updated');

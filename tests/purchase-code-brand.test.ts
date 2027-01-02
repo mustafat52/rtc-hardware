@@ -72,7 +72,7 @@ describe('purchase code-first entry', () => {
     expect(rows).toContain('item-code-${mode}-${i}');
     expect(rows).toContain('<label>Code</label>');
     expect(rows).toContain('productByExactCode(state.products, code)');
-    expect(rows).toContain('label: product.name');
+    expect(rows).toContain('label: productDisplayName(product)');
     expect(rows).toContain('rate: defaultRateFor(product)');
     expect(rows).toContain('purchaseRatePrefill(state, product.id)');
     expect(rows).toContain('No product with code {row.code!.trim()}. Search by name');
@@ -91,8 +91,8 @@ describe('purchase code-first entry', () => {
 
   it('edit / repeat / reorder purchase rows open with code + name filled', () => {
     expect(appSource).toContain('normalizePurchaseRows(');
-    expect(appSource).toContain("code: prod?.code || '', productId: prod?.id, label: prod ? prod.name : it.productName");
-    expect(appSource).toContain('code: product.code, productId: product.id, label: product.name');
+    expect(appSource).toContain("code: prod?.code || '', productId: prod?.id, label: prod ? productDisplayName(prod) : it.productName");
+    expect(appSource).toContain('code: product.code, productId: product.id, label: productDisplayName(product)');
     // Repeat purchase keeps the rate for employee too.
     expect(appSource).not.toContain('rate: isOwner ? String(it.rate) : \'\'');
   });

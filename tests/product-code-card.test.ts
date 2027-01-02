@@ -14,14 +14,14 @@ describe('product code on card and detail', () => {
     expect(codeRow).toBeGreaterThan(card);
     expect(codeRow).toBeLessThan(stockRow);
     expect(codeRow).toBeLessThan(ownerBlock); // employee sees it too
-    expect(appSource).toContain("{p.code ? p.code : 'No code'}");
+    expect(appSource).toContain('{p.code ? p.code : DASH}');
   });
 
-  it('detail header shows a Code badge, or No code', () => {
-    expect(appSource).toContain("product.code ? `Code ${product.code}` : 'No code'");
+  it('detail header shows a Code badge, or Code dash', () => {
+    expect(appSource).toContain('product.code ? `Code ${product.code}` : `Code ${DASH}`');
   });
 
   it('order/purchase search dropdown labels the code', () => {
-    expect(appSource).toContain("prod.code ? `Code ${prod.code} · ` : 'No code · '");
+    expect(appSource).toContain('prod.code ? `Code ${prod.code} · ` : `Code ${DASH} · `');
   });
 });

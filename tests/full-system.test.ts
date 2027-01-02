@@ -511,8 +511,10 @@ describe('edge inputs and regression fixes', () => {
     expect(s.products[0].stock).toBe(33);
     expect(s.products[0].openingStock).toBe(50);
     invariants(s);
+    // Missing price column is fine now: price imports blank (dash).
     const missing = parseProductCsv('name,code\nNo Price,301');
-    expect(missing[0].error).toBeTruthy();
+    expect(missing[0].error).toBeUndefined();
+    expect(missing[0].sellingPrice).toBe(0);
   });
 
   it('malformed backup is rejected and sequences never go backwards', () => {

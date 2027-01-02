@@ -62,6 +62,8 @@ import {
   type ImportRow,
   type ImportSummary,
   lastSupplierForProduct,
+  productDisplayName,
+  DASH,
   lastPurchaseRates,
   partyDue,
   consumeLoadIssue,
@@ -1156,7 +1158,7 @@ function GlobalSearch({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
   const match = (...parts: (string | undefined)[]) =>
     !!query && parts.some((x) => (x || '').toLowerCase().includes(query));
 
-  const products = state.products.filter((p) => !p.archived && match(p.name, p.code, p.brand)).slice(0, 5);
+  const products = state.products.filter((p) => !p.archived && match(p.name, p.code, p.brand, p.category)).slice(0, 5);
   const customers = state.customers.filter((c) => match(c.name, c.phone)).slice(0, 4);
   const suppliers = state.suppliers.filter((c) => match(c.name, c.phone)).slice(0, 4);
   const sales = [...state.sales].sort((a, b) => b.date.localeCompare(a.date))
@@ -1206,7 +1208,7 @@ function GlobalSearch({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
               <div className="search-group">Products</div>
               {products.map((p) => (
                 <button key={p.id} className="list-row" onClick={() => jump('product', p.id)}>
-                  <span><span className="strong">{p.name}</span><br /><span className="muted small">{p.code} · Stock {p.stock} {p.unit}</span></span>
+                  <span><span className="strong">{productDisplayName(p)}</span><br /><span className="muted small">{p.code || DASH} · Stock {p.stock} {p.unit}</span></span>
                   <span className="strong">{fmtMoney(p.sellingPrice)}</span>
                 </button>
               ))}
@@ -1497,7 +1499,7 @@ function Dashboard({
     go('purchase-new', undefined, {
       supplierName: last?.supplierName || '',
       supplierPhone: last?.supplierPhone || '',
-      items: [{ code: product.code, productId: product.id, label: product.name, qty: String(suggestedReorderQty(product, threshold)), rate: last ? String(last.rate) : '' }],
+      items: [{ code: product.code, productId: product.id, label: productDisplayName(product), qty: String(suggestedReorderQty(product, threshold)), rate: last ? String(last.rate) : '' }],
     });
   };
 
@@ -1859,7 +1861,7 @@ function Dashboard({
             {lowStock.map((prod) => (
               <div key={prod.id} className="list-row low-row">
                 <button className="low-main" onClick={() => go('product', prod.id)}>
-                  <span className="strong">{prod.name}</span>
+                  <span className="strong">{productDisplayName(prod)}</span>
                   <br />
                   <span className="muted small">
                     Stock {prod.stock} {prod.unit} · alert at {threshold} or below · order {suggestedReorderQty(prod, threshold)} {prod.unit}
@@ -1947,14 +1949,15 @@ function ProductFormModal({
   const categories = allCategories(state);
   const [name, setName] = useState(product?.name || '');
   const [code, setCode] = useState(product?.code || '');
-  const [category, setCategory] = useState(product?.category || categories[0] || '');
+  // Category starts blank (dash) — nothing on this form is compulsory.
+  const [category, setCategory] = useState(product?.category || '');
   // No Brand field on this form (client request). A brand already stored
   // on the product (e.g. from CSV import) is preserved untouched on edit.
   const existingBrand = product?.brand || '';
   const [unit, setUnit] = useState(product?.unit || 'pcs');
-  const [sellingPrice, setSellingPrice] = useState(product ? String(product.sellingPrice) : '');
-  const [openingStock, setOpeningStock] = useState(product ? String(product.openingStock) : '0');
-  const [openingCost, setOpeningCost] = useState(product ? String(product.openingCost) : '');
+  const [sellingPrice, setSellingPrice] = useState(product && product.sellingPrice > 0 ? String(product.sellingPrice) : '');
+  const [openingStock, setOpeningStock] = useState(product ? String(product.openingStock) : '');
+  const [openingCost, setOpeningCost] = useState(product && product.openingCost > 0 ? String(product.openingCost) : '');
   const [error, setError] = useState('');
   const save = useSave();
   const requestId = useRef(newRequestId());
@@ -1962,13 +1965,10 @@ function ProductFormModal({
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return setError('Product name is required');
-    if (!effectiveCategory) {
-      return setError(isOwner
-        ? 'No categories yet. Add one in Manage Categories first.'
-        : 'No categories yet. Ask the owner to add a category in Manage Categories.');
-    }
-    if (!isValidNumberText(sellingPrice) || !(num(sellingPrice) > 0)) return setError('Enter a selling price more than ₹0');
+    // Nothing is compulsory: staff may not know every detail, but the
+    // stock must go in. Blank details show as a dash on the card and
+    // can be filled later from Edit. Only wrong numbers are stopped.
+    if (!isValidNumberText(sellingPrice) || num(sellingPrice) < 0) return setError('Selling price cannot be negative');
     if (code.trim() && state.products.some((x) => !x.archived && x.id !== product?.id && x.code.trim().toLowerCase() === code.trim().toLowerCase())) {
       return setError(`Product code ${code.trim()} is already used. Use a different code.`);
     }
@@ -2035,7 +2035,7 @@ function ProductFormModal({
           );
         }
       });
-      toast(product ? 'Product updated' : `Product added · ${name.trim()}`);
+      toast(product ? 'Product updated' : `Product added · ${name.trim() || code.trim() || DASH}`);
       onClose();
     } catch (err) {
       if (err instanceof Error && err.message !== '__busy__') setError(err.message);
@@ -2047,27 +2047,19 @@ function ProductFormModal({
       <form onSubmit={submit}>
         {error && <div className="error-box">{error}</div>}
         <div className="form-grid">
-          <Field label="Product name" span2>
-            <input className="input input-lg" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Cement 50kg Bag" required autoFocus />
+          <Field label="Product name" span2 helper="Leave anything blank if not known — it shows as — and can be added later.">
+            <input className="input input-lg" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Cement 50kg Bag" autoFocus />
           </Field>
           <Field label="Code / SKU">
             <input className="input" value={code} onChange={(e) => setCode(e.target.value)} placeholder="e.g. 101" />
           </Field>
-          <Field
-            label="Category"
-            helper={categories.length === 0
-              ? (isOwner
-                ? 'No categories yet — add one in Manage Categories first.'
-                : 'No categories yet — ask the owner to add a category in Manage Categories.')
-              : undefined}
-          >
+          <Field label="Category">
             <select
-              className="input" value={category} disabled={categories.length === 0}
+              className="input" value={category}
               onChange={(e) => setCategory(e.target.value)} aria-label="Category"
             >
-              {categories.length === 0
-                ? <option value="">No categories</option>
-                : categories.map((c) => <option key={c} value={c}>{c}</option>)}
+              <option value="">{DASH}</option>
+              {categories.map((c) => <option key={c} value={c}>{c}</option>)}
             </select>
           </Field>
           <Field label="Unit">
@@ -2083,7 +2075,7 @@ function ProductFormModal({
               <div className="opening-row span2">
                 <Field label="Opening stock qty">
                   <span className="input-wrap">
-                    <input className="input has-suffix" type="number" min="0" step="any" inputMode="decimal" value={openingStock} onChange={(e) => setOpeningStock(e.target.value)} aria-label="Opening stock qty" />
+                    <input className="input has-suffix" type="number" min="0" step="any" inputMode="decimal" value={openingStock} onChange={(e) => setOpeningStock(e.target.value)} placeholder="0" aria-label="Opening stock qty" />
                     <span className="input-suffix">{unit}</span>
                   </span>
                 </Field>
@@ -2139,7 +2131,7 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
     .filter((p) => !lowOnly || isLowStock(p, lowStockThreshold(state)))
     .filter((p) => {
       const q = search.trim().toLowerCase();
-      return !q || p.name.toLowerCase().includes(q) || p.code.toLowerCase().includes(q) || p.brand.toLowerCase().includes(q);
+      return !q || p.name.toLowerCase().includes(q) || p.code.toLowerCase().includes(q) || p.brand.toLowerCase().includes(q) || p.category.toLowerCase().includes(q);
     })
     .sort((a, b) => {
       // Exact product code first when searching.
@@ -2208,23 +2200,23 @@ function Products({ ctx, initialLowOnly = false, initialAdd = false }: { ctx: Ct
           const lastRate = lastRates.get(p.id) ?? null;
           return (
             <button key={p.id} className="product-card" onClick={() => go('product', p.id)}>
-              <div className="p-name">{p.name}</div>
-              <div className="p-meta">{[p.brand, p.category].filter(Boolean).join(' · ')}</div>
+              <div className="p-name">{productDisplayName(p)}</div>
+              <div className="p-meta">{[p.brand, p.category].filter(Boolean).join(' · ') || DASH}</div>
               <div className="p-rows">
                 <span className="k">Code</span>
-                <span className="v">{p.code ? p.code : 'No code'}</span>
+                <span className="v">{p.code ? p.code : DASH}</span>
                 <span className="k">Stock</span>
                 <span className="v">{p.stock} {p.unit}</span>
                 <span className="k">Selling price</span>
-                <span className="v">{fmtMoney(p.sellingPrice)}</span>
+                <span className="v">{p.sellingPrice > 0 ? fmtMoney(p.sellingPrice) : DASH}</span>
                 {isOwner && (
                   <>
                     <span className="k">Avg purchase price</span>
-                    <span className="v">{p.avgCost > 0 ? fmtMoney(p.avgCost) : '-'}</span>
+                    <span className="v">{p.avgCost > 0 ? fmtMoney(p.avgCost) : DASH}</span>
                     <span className="k">Last purchase price</span>
-                    <span className="v">{lastRate !== null ? fmtMoney(lastRate) : '-'}</span>
+                    <span className="v">{lastRate !== null ? fmtMoney(lastRate) : DASH}</span>
                     <span className="k">Stock value</span>
-                    <span className="v">{fmtMoney(round2(p.stock * p.avgCost))}</span>
+                    <span className="v">{p.avgCost > 0 ? fmtMoney(round2(p.stock * p.avgCost)) : DASH}</span>
                   </>
                 )}
               </div>
@@ -2694,7 +2686,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       });
       setAdjustQty('');
       setAdjustReason('');
-      toast(sign > 0 ? `Stock added · ${product.name}` : `Stock removed · ${product.name}`);
+      toast(sign > 0 ? `Stock added · ${productDisplayName(product)}` : `Stock removed · ${productDisplayName(product)}`);
     } catch (err) {
       if (err instanceof Error && err.message !== '__busy__') setError(err.message);
     }
@@ -2702,7 +2694,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
 
   const doArchive = async () => {
     const ok = await confirm({
-      title: `Remove "${product.name}"?`,
+      title: `Remove "${productDisplayName(product)}"?`,
       message: 'It will disappear from the product list and new orders. Its purchase and order history stays saved in old orders.',
       confirmLabel: 'Remove Product',
       danger: true,
@@ -2732,7 +2724,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       items: [{
         code: product.code,
         productId: product.id,
-        label: product.name,
+        label: productDisplayName(product),
         qty: String(suggestedReorderQty(product, lowStockThreshold(state))),
         rate: last ? String(last.rate) : '',
       }],
@@ -2744,10 +2736,10 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       <button className="back-link" onClick={() => go('products')}>← Products / Stock</button>
       <div className="page-head">
         <div>
-          <h1>{product.name}</h1>
+          <h1>{productDisplayName(product)}</h1>
           <div className="sub">
-            <span className={`badge ${product.code ? 'green' : 'amber'}`}>{product.code ? `Code ${product.code}` : 'No code'}</span>
-            {' '}{[product.brand, product.category].filter(Boolean).join(' · ')}
+            <span className={`badge ${product.code ? 'green' : 'amber'}`}>{product.code ? `Code ${product.code}` : `Code ${DASH}`}</span>
+            {' '}{[product.brand, product.category].filter(Boolean).join(' · ') || DASH}
           </div>
         </div>
         <div className="btn-row">
@@ -2767,19 +2759,19 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
         </div>
         <div className="stat">
           <div className="label">Selling Price</div>
-          <div className="value">{fmtMoney(product.sellingPrice)}</div>
+          <div className="value">{product.sellingPrice > 0 ? fmtMoney(product.sellingPrice) : DASH}</div>
           <div className="note">Per {product.unit}</div>
         </div>
         {isOwner && (
           <>
             <div className="stat">
               <div className="label">Avg Purchase Price</div>
-              <div className="value">{product.avgCost > 0 ? fmtMoney(product.avgCost) : '-'}</div>
-              <div className="note">Last bought at {lastRate !== null ? fmtMoney(lastRate) : '-'}</div>
+              <div className="value">{product.avgCost > 0 ? fmtMoney(product.avgCost) : DASH}</div>
+              <div className="note">Last bought at {lastRate !== null ? fmtMoney(lastRate) : DASH}</div>
             </div>
             <div className="stat">
               <div className="label">Stock Value</div>
-              <div className="value">{fmtMoney(round2(product.stock * product.avgCost))}</div>
+              <div className="value">{product.avgCost > 0 ? fmtMoney(round2(product.stock * product.avgCost)) : DASH}</div>
               <div className="note">Stock × avg purchase price</div>
             </div>
           </>
@@ -2795,7 +2787,9 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
             <span className="k">Total sold</span>
             <span>{totalSoldQty} {product.unit}{totalReturnedQty > 0 ? ` (after ${totalReturnedQty} ${product.unit} returned)` : ''}</span>
             <span className="k">Opening stock</span>
-            <span>{product.openingStock} {product.unit} at {fmtMoney(product.openingCost)}</span>
+            <span>{product.openingStock > 0 || product.openingCost > 0
+              ? `${product.openingStock} ${product.unit} at ${product.openingCost > 0 ? fmtMoney(product.openingCost) : DASH}`
+              : DASH}</span>
             <span className="k">Low stock alert</span>
             <span>At {lowStockThreshold(state)} {product.unit} or below (shop-wide, set in Settings)</span>
           </div>
@@ -2928,7 +2922,7 @@ interface ItemRow {
   rate: string;
 }
 
-const productLabel = (p: Product) => (p.code ? `${p.name} (${p.code})` : p.name);
+const productLabel = (p: Product) => (p.code ? `${productDisplayName(p)} (${p.code})` : productDisplayName(p));
 
 function resolveProduct(state: State, label: string): Product | undefined {
   const q = label.trim().toLowerCase();
@@ -2967,7 +2961,7 @@ function normalizePurchaseRows(state: State, rows: ItemRow[]): ItemRow[] {
     return {
       code: product.code,
       productId: product.id,
-      label: product.name,
+      label: productDisplayName(product),
       qty: row.qty,
       rate: row.rate,
     };
@@ -3060,15 +3054,15 @@ function ProductPicker({
               onMouseEnter={() => setHighlight(i)}
             >
               <span className="picker-main">
-                <span className="strong">{prod.name}</span>
+                <span className="strong">{productDisplayName(prod)}</span>
                 <span className="muted small">
-                  {prod.code ? `Code ${prod.code} · ` : 'No code · '}Stock {prod.stock} {prod.unit}
+                  {prod.code ? `Code ${prod.code} · ` : `Code ${DASH} · `}Stock {prod.stock} {prod.unit}
                   {mode === 'sale' && prod.stock <= 0 ? ' · Out of stock' : ''}
                 </span>
               </span>
               <span className="picker-price">
                 {mode === 'sale'
-                  ? fmtMoney(prod.sellingPrice)
+                  ? (prod.sellingPrice > 0 ? fmtMoney(prod.sellingPrice) : DASH)
                   : (() => {
                       const last = lastPurchaseRate(state, prod.id);
                       if (last !== null) return <span className="muted small">last {fmtMoney(last)}</span>;
@@ -3109,7 +3103,7 @@ function ItemRows({
   const isPurchase = mode === 'purchase';
 
   const defaultRateFor = (product: Product): string => {
-    if (mode === 'sale') return String(product.sellingPrice);
+    if (mode === 'sale') return product.sellingPrice > 0 ? String(product.sellingPrice) : '';
     // Last purchase rate for owner and employee alike (purchase rates are
     // visible to both); blank when never purchased — never invented.
     return purchaseRatePrefill(state, product.id);
@@ -3127,7 +3121,7 @@ function ItemRows({
       ? {
           code: product.code,
           productId: product.id,
-          label: isPurchase ? product.name : productLabel(product),
+          label: isPurchase ? productDisplayName(product) : productLabel(product),
           qty: r.qty || '1',
           rate: defaultRateFor(product),
         }
@@ -3146,7 +3140,7 @@ function ItemRows({
         return {
           code,
           productId: product.id,
-          label: product.name,
+          label: productDisplayName(product),
           qty: r.qty || '1',
           rate: defaultRateFor(product),
         };
@@ -3336,8 +3330,8 @@ function rowsToItems(ctx: Ctx, rows: ItemRow[]): { productId: string; qty: numbe
         ? `No product with code ${r.code.trim()}. Search by name or remove that row.`
         : `Select a product from the list (you typed "${r.label}")`);
     }
-    if (!isValidNumberText(r.qty) || !(num(r.qty) > 0)) throw new Error(`Enter qty more than 0 for ${product.name}`);
-    if (!isValidNumberText(r.rate) || num(r.rate) < 0) throw new Error(`Enter a valid rate for ${product.name}`);
+    if (!isValidNumberText(r.qty) || !(num(r.qty) > 0)) throw new Error(`Enter qty more than 0 for ${productDisplayName(product)}`);
+    if (!isValidNumberText(r.rate) || num(r.rate) < 0) throw new Error(`Enter a valid rate for ${productDisplayName(product)}`);
     return { productId: product.id, qty: num(r.qty), rate: num(r.rate) };
   });
 }
@@ -3866,7 +3860,7 @@ function PurchaseDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       paymentMode: purchase.paymentMode,
       items: purchase.items.map((it) => {
         const prod = state.products.find((x) => x.id === it.productId);
-        return { code: prod?.code || '', productId: prod?.id, label: prod ? prod.name : it.productName, qty: String(it.qty), rate: String(it.rate) };
+        return { code: prod?.code || '', productId: prod?.id, label: prod ? productDisplayName(prod) : it.productName, qty: String(it.qty), rate: String(it.rate) };
       }),
       discount: purchase.discount ? String(purchase.discount) : '',
     } satisfies BillPrefill);
@@ -3878,7 +3872,7 @@ function PurchaseDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       supplierPhone: supplier?.phone || '',
       items: purchase.items.map((it) => {
         const prod = state.products.find((x) => x.id === it.productId);
-        return { code: prod?.code || '', productId: prod?.id, label: prod ? prod.name : it.productName, qty: String(it.qty), rate: String(it.rate) };
+        return { code: prod?.code || '', productId: prod?.id, label: prod ? productDisplayName(prod) : it.productName, qty: String(it.qty), rate: String(it.rate) };
       }),
       discount: purchase.discount ? String(purchase.discount) : '',
     } satisfies BillPrefill);
@@ -4510,7 +4504,7 @@ function SaleNew({ ctx, prefill }: { ctx: Ctx; prefill?: BillPrefill }) {
     setSkuError('');
     setSku('');
     const idx = tapAdd(product);
-    toast(`${product.name} added`, 'info');
+    toast(`${productDisplayName(product)} added`, 'info');
     window.setTimeout(() => {
       const el = document.getElementById(`item-qty-sale-${idx}`);
       if (el) focusEnterField(el);
@@ -6262,9 +6256,9 @@ function Reports({ ctx }: { ctx: Ctx }) {
           <h2>Top Products by Profit</h2>
           {pl.topProducts.length === 0 && <p className="muted">No sales in this period.</p>}
           {pl.topProducts.map((p) => (
-            <div key={p.name} className="list-row">
+            <div key={`${p.name}-${p.qty}`} className="list-row">
               <span>
-                <span className="strong">{p.name}</span>
+                <span className="strong">{p.name || DASH}</span>
                 <br />
                 <span className="muted small">Sold {p.qty} · Sales {fmtMoney(p.sales)}</span>
               </span>

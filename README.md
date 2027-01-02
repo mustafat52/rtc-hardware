@@ -44,7 +44,11 @@ Product categories are RTC's exact 14, in this order: Asian paints,
 Birla opus, F cpvc, F upvc, K cpvc, K upvc, KING, ASTRAL, PIDILITE, LOCK,
 DEEP PAINTS, AQ, BIRLA, BRUSH. New categories are added by the owner in
 **Products → Manage Categories** (Add category at the top of that dialog)
-and appear after these; Add/Edit Product only picks an existing category.
+and appear after these; Add/Edit Product picks an existing category or
+leaves it blank. **No Add Product field is compulsory** — name, code,
+category, unit, selling price, opening qty and opening price may all be
+left blank so stock still goes in; whatever is not entered shows **—**
+on the product card and can be filled later from Edit Product.
 
 ## Run locally
 
@@ -107,8 +111,9 @@ the service-role/secret key). Without them the app shows the setup screen.
   checklist. **Day Closing is in Reports only**, not on the dashboard.
 - **Products / Stock** — search by name or plain numeric code (exact code
   first), category + low-stock filters. Add/edit product picks a category
-  from the dropdown of existing categories only — there is no add-category
-  option on that page. The owner adds, renames and deletes categories in
+  from the dropdown of existing categories, or leaves it **—** — there is
+  no add-category option on that page, and no field on the form is
+  compulsory (blank details show as **—** on the card, filled later). The owner adds, renames and deletes categories in
   **Manage Categories** (Add category at the top of the dialog; each row
   shows its product count; deleting a category products use asks where
   to move them first).
@@ -125,6 +130,8 @@ the service-role/secret key). Without them the app shows the setup screen.
   duplicates, choose **Skip existing** or **Update existing**, then import
   with a result summary. This is how the numbered catalogue gets in. Owner import may create
   categories named in the sheet; that is the only bulk path that does.
+  Blank name/code/category/price cells import as blank (dash on the
+  card); in Update mode blank cells never wipe details already known.
 - **Purchases** — supplier identified by **mobile number (required)**; name
   optional. An existing number auto-fills the name and shows dues; a new
   number creates the supplier on save. Each item row starts with a **Code**

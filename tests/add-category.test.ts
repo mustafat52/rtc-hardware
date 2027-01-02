@@ -79,7 +79,7 @@ describe('add category in Manage Categories only', () => {
       appSource.indexOf('function Products('),
     );
     expect(form).not.toContain('createCategory');
-    expect(form).toContain('ask the owner to add a category in Manage Categories');
+    expect(form).toContain('<option value="">{DASH}</option>'); // category may stay blank
   });
 
   it('SQL: create_category owner-only, product paths reject unknown categories', () => {

@@ -76,12 +76,15 @@ insert into public.shop_settings (id) values (1) on conflict (id) do nothing;
 -- NOTE: no cost columns here. Costs are in product_costs (owner-only).
 create table if not exists public.products (
   id uuid primary key default gen_random_uuid(),
-  name text not null check (length(trim(name)) > 0),
+  -- No product detail is compulsory: staff may not know name/code/
+  -- category/price yet, but the stock must still go in. Blank/0
+  -- shows as a dash on the card and can be filled later via Edit.
+  name text not null default '',
   code text not null default '',
-  category text not null default 'Asian paints',
+  category text not null default '',
   brand text not null default '',
   unit text not null default 'pcs',
-  selling_price numeric(12,2) not null default 1 check (selling_price > 0),
+  selling_price numeric(12,2) not null default 0 check (selling_price >= 0),
   stock numeric(12,2) not null default 0 check (stock >= 0),
   -- Deprecated per-product alert column, kept for compatibility only.
   -- Nothing reads it; shop_settings.default_low_stock is the only rule.
@@ -511,10 +514,10 @@ $$;
 
 -- Categories are created only by the owner in Manage Categories
 -- (create_category RPC), the owner's CSV catalogue import, or backup
--- restore. A product insert/edit must name an EXISTING category:
--- an unknown name is rejected here, never auto-created, so the
--- employee side cannot invent categories through Add/Edit Product
--- or a direct table update. Blank falls back to the first category.
+-- restore. A product insert/edit may name an EXISTING category or
+-- leave it blank (dash on the card, filled later): an unknown name
+-- is rejected here, never auto-created, so the employee side cannot
+-- invent categories through Add/Edit Product or a direct update.
 create or replace function public.ensure_product_category()
 returns trigger
 language plpgsql security definer set search_path = ''
@@ -523,15 +526,11 @@ declare
   v_category text;
 begin
   new.code := trim(coalesce(new.code, ''));
-  new.name := trim(new.name);
+  new.name := trim(coalesce(new.name, ''));
   new.brand := trim(coalesce(new.brand, ''));
   new.unit := coalesce(nullif(trim(new.unit), ''), 'pcs');
   if trim(coalesce(new.category, '')) = '' then
-    select name into v_category from public.categories
-    order by sort_order, name limit 1;
-    if v_category is null then
-      raise exception 'No categories yet. Ask the owner to add a category in Manage Categories.';
-    end if;
+    v_category := '';
   else
     select name into v_category from public.categories
     where lower(name) = lower(trim(new.category)) limit 1;
@@ -549,6 +548,41 @@ create trigger trg_products_category
 before insert or update of category, code, name, brand, unit
 on public.products
 for each row execute function public.ensure_product_category();
+
+-- Bill-line name snapshot for a product whose name was not entered
+-- yet: its code identifies it on the printed bill, else a dash.
+create or replace function public.fill_item_product_name()
+returns trigger
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_name text;
+  v_code text;
+begin
+  if trim(coalesce(new.product_name, '')) = '' then
+    select name, code into v_name, v_code
+    from public.products where id = new.product_id;
+    new.product_name := coalesce(
+      nullif(trim(coalesce(v_name, '')), ''),
+      case when trim(coalesce(v_code, '')) <> ''
+           then 'Code ' || trim(v_code) else '—' end);
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_sale_items_name on public.sale_items;
+create trigger trg_sale_items_name
+before insert on public.sale_items
+for each row execute function public.fill_item_product_name();
+drop trigger if exists trg_purchase_items_name on public.purchase_items;
+create trigger trg_purchase_items_name
+before insert on public.purchase_items
+for each row execute function public.fill_item_product_name();
+drop trigger if exists trg_estimate_items_name on public.estimate_items;
+create trigger trg_estimate_items_name
+before insert on public.estimate_items
+for each row execute function public.fill_item_product_name();
 
 -- ---------------------------------------------------------------- sales returns
 -- Customer brings back part/all of an order: stock re-added at the
@@ -610,6 +644,11 @@ create index if not exists idx_sales_returns_customer on public.sales_returns (c
 create index if not exists idx_sales_return_items_return on public.sales_return_items (return_id);
 create index if not exists idx_sales_return_items_product on public.sales_return_items (product_id);
 create index if not exists idx_sales_return_items_seq on public.sales_return_items (seq);
+
+drop trigger if exists trg_sales_return_items_name on public.sales_return_items;
+create trigger trg_sales_return_items_name
+before insert on public.sales_return_items
+for each row execute function public.fill_item_product_name();
 
 -- Return-adjustment rows live in payments (so every due figure updates)
 -- with non-cash modes; widen the mode check and link them to the return.
@@ -1423,6 +1462,7 @@ grant execute on function public.current_username() to authenticated;
 revoke all on function public.idempotency_lookup(uuid,text,jsonb) from public, anon, authenticated;
 revoke all on function public.idempotency_store(uuid,text,jsonb,jsonb,uuid) from public, anon, authenticated;
 revoke all on function public.ensure_product_category() from public, anon, authenticated;
+revoke all on function public.fill_item_product_name() from public, anon, authenticated;
 
 -- ================================================================ RPCs
 -- All stock/money math is server-side and atomic. Client-sent totals are
@@ -1450,11 +1490,10 @@ begin
   v_me := public.require_active();
   v_existing := public.idempotency_lookup(p_request_id, 'create_product', v_payload);
   if v_existing is not null then return (v_existing->>'id')::uuid; end if;
-  if length(trim(coalesce(p_name, ''))) = 0 then
-    raise exception 'Product name is required';
-  end if;
-  if coalesce(p_selling_price, 0) <= 0 then
-    raise exception 'Selling price must be more than 0';
+  -- Nothing is compulsory (name/code/category/price may be blank,
+  -- shown as a dash and filled later); only negatives are stopped.
+  if coalesce(p_selling_price, 0) < 0 then
+    raise exception 'Selling price cannot be negative';
   end if;
   if coalesce(p_opening_stock, 0) < 0 or v_cost < 0 then
     raise exception 'Stock and cost cannot be negative';
@@ -1472,14 +1511,11 @@ begin
   -- product_costs table. The employee can write it here on create
   -- but still cannot read average cost / profit / stock value back.
 
-  -- Existing categories only (see ensure_product_category trigger):
-  -- Add Product picks from the list; it never creates a category.
+  -- Existing category or blank (see ensure_product_category trigger):
+  -- Add Product picks from the list or leaves it blank; it never
+  -- creates a category.
   if trim(coalesce(p_category, '')) = '' then
-    select name into v_category from public.categories
-    order by sort_order, name limit 1;
-    if v_category is null then
-      raise exception 'No categories yet. Ask the owner to add a category in Manage Categories.';
-    end if;
+    v_category := '';
   else
     select name into v_category from public.categories
     where lower(name) = lower(trim(p_category)) limit 1;
@@ -1491,7 +1527,7 @@ begin
   insert into public.products
     (name, code, category, brand, unit, selling_price, stock, low_stock_qty, created_by)
   values
-    (trim(p_name), coalesce(trim(p_code), ''), v_category,
+    (coalesce(trim(p_name), ''), coalesce(trim(p_code), ''), v_category,
      coalesce(trim(p_brand), ''), coalesce(nullif(trim(p_unit), ''), 'pcs'),
      coalesce(p_selling_price, 0), coalesce(p_opening_stock, 0),
      (select default_low_stock from public.shop_settings where id = 1), v_me.id)
@@ -3288,11 +3324,10 @@ begin
 
   for v_row in select * from jsonb_array_elements(p_rows) loop
     begin
-      if length(trim(coalesce(v_row->>'name', ''))) = 0 then
-        raise exception 'Product name is missing';
-      end if;
-      if coalesce((v_row->>'sellingPrice')::numeric, 0) <= 0 then
-        raise exception 'Selling price must be more than 0';
+      -- No column is compulsory: blank name/code/category/price
+      -- import as blank (dash on the card, filled later).
+      if coalesce((v_row->>'sellingPrice')::numeric, 0) < 0 then
+        raise exception 'Selling price cannot be negative';
       end if;
       -- A legacy 'lowStockQty' in old sheets is ignored on purpose.
       if coalesce((v_row->>'openingStock')::numeric, 0) < 0
@@ -3305,9 +3340,11 @@ begin
       end if;
       if v_code <> '' then v_seen := v_seen || lower(v_code); end if;
 
-      insert into public.categories (name, created_by)
-      values (coalesce(nullif(trim(v_row->>'category'), ''), 'Asian paints'), v_me.id)
-      on conflict do nothing;
+      if trim(coalesce(v_row->>'category', '')) <> '' then
+        insert into public.categories (name, created_by)
+        values (trim(v_row->>'category'), v_me.id)
+        on conflict do nothing;
+      end if;
 
       v_existing := null;
       if v_code <> '' then
@@ -3320,12 +3357,15 @@ begin
         v_skipped := v_skipped + 1;
       elsif v_existing.id is not null and p_mode = 'update' then
         v_delta := round(coalesce((v_row->>'openingStock')::numeric, 0) - v_existing.stock, 2);
+        -- Blank cells never wipe details already known.
         update public.products set
-          name = trim(v_row->>'name'),
-          category = coalesce(nullif(trim(v_row->>'category'), ''), 'Asian paints'),
-          brand = coalesce(trim(v_row->>'brand'), ''),
-          unit = coalesce(nullif(trim(v_row->>'unit'), ''), 'pcs'),
-          selling_price = (v_row->>'sellingPrice')::numeric,
+          name = coalesce(nullif(trim(v_row->>'name'), ''), v_existing.name),
+          category = coalesce(nullif(trim(v_row->>'category'), ''), v_existing.category),
+          brand = coalesce(nullif(trim(v_row->>'brand'), ''), v_existing.brand),
+          unit = coalesce(nullif(trim(v_row->>'unit'), ''), v_existing.unit),
+          selling_price = case when coalesce((v_row->>'sellingPrice')::numeric, 0) > 0
+                               then (v_row->>'sellingPrice')::numeric
+                               else v_existing.selling_price end,
           stock = coalesce((v_row->>'openingStock')::numeric, 0),
           archived = false, updated_at = now()
         where id = v_existing.id;
@@ -3356,11 +3396,11 @@ begin
         v_updated := v_updated + 1;
       else
         v_product_id := public.create_product(
-          trim(v_row->>'name'), v_code,
-          coalesce(nullif(trim(v_row->>'category'), ''), 'Asian paints'),
+          coalesce(trim(v_row->>'name'), ''), v_code,
+          coalesce(trim(v_row->>'category'), ''),
           coalesce(trim(v_row->>'brand'), ''),
           coalesce(nullif(trim(v_row->>'unit'), ''), 'pcs'),
-          (v_row->>'sellingPrice')::numeric,
+          coalesce((v_row->>'sellingPrice')::numeric, 0),
           coalesce((v_row->>'openingStock')::numeric, 0),
           coalesce((v_row->>'openingCost')::numeric, 0)
         );
@@ -3515,8 +3555,9 @@ begin
   from jsonb_array_elements(coalesce(p_state->'customers', '[]'::jsonb)) e;
 
   insert into public.categories (name, created_by)
-  select distinct coalesce(nullif(trim(e->>'category'), ''), 'Asian paints'), v_me.id
+  select distinct trim(e->>'category'), v_me.id
   from jsonb_array_elements(p_state->'products') e
+  where trim(coalesce(e->>'category', '')) <> ''
   on conflict do nothing;
   insert into public.categories (name, created_by)
   select trim(e #>> '{}'), v_me.id
@@ -3527,8 +3568,8 @@ begin
   insert into public.products
     (id, name, code, category, brand, unit, selling_price, stock,
      low_stock_qty, archived, created_by)
-  select public.backup_uuid(e->>'id'), e->>'name',
-         coalesce(e->>'code', ''), coalesce(nullif(e->>'category', ''), 'Asian paints'),
+  select public.backup_uuid(e->>'id'), coalesce(e->>'name', ''),
+         coalesce(e->>'code', ''), coalesce(e->>'category', ''),
          coalesce(e->>'brand', ''), coalesce(nullif(e->>'unit', ''), 'pcs'),
          coalesce((e->>'sellingPrice')::numeric, 0),
          greatest(coalesce((e->>'stock')::numeric, 0), 0),

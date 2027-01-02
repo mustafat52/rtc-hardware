@@ -34,6 +34,23 @@ export interface Product {
   archived: boolean;
 }
 
+/** Shown wherever a product detail was not entered yet. */
+export const DASH = '—';
+
+/** Product name for display: dash when staff have not entered it yet. */
+export function productDisplayName(p: { name: string }): string {
+  return p.name.trim() || DASH;
+}
+
+/**
+ * Name snapshot stored on order/purchase/estimate lines: the entered
+ * name, else its code so the printed bill still identifies the item,
+ * else a dash.
+ */
+export function productBillLabel(p: { name: string; code: string }): string {
+  return p.name.trim() || (p.code.trim() ? `Code ${p.code.trim()}` : DASH);
+}
+
 export interface Party {
   id: string;
   name: string;
@@ -422,10 +439,10 @@ function validateItemNumbers(
   qtyInput: number,
   rateInput: number,
 ): { qty: number; rate: number } {
-  const qty = assertFinite(qtyInput, `Qty for ${product.name}`);
-  if (qty <= 0) throw new Error(`Qty must be more than 0 for ${product.name}`);
-  const rate = assertFinite(rateInput, `Rate for ${product.name}`);
-  if (rate < 0) throw new Error(`Rate cannot be negative for ${product.name}`);
+  const qty = assertFinite(qtyInput, `Qty for ${productDisplayName(product)}`);
+  if (qty <= 0) throw new Error(`Qty must be more than 0 for ${productDisplayName(product)}`);
+  const rate = assertFinite(rateInput, `Rate for ${productDisplayName(product)}`);
+  if (rate < 0) throw new Error(`Rate cannot be negative for ${productDisplayName(product)}`);
   return { qty: round2(qty), rate: round2(rate) };
 }
 
@@ -436,7 +453,7 @@ function assertUniqueProductCode(state: State, code: string, excludeId?: string)
     (x) => x.id !== excludeId && x.code.trim().toLowerCase() === key,
   );
   if (clash) {
-    throw new Error(`Product code ${code.trim()} is already used by ${clash.name}. Use a different code.`);
+    throw new Error(`Product code ${code.trim()} is already used by ${productDisplayName(clash)}. Use a different code.`);
   }
 }
 
@@ -542,18 +559,16 @@ export function categoryNameError(state: State, name: string): string {
 
 /**
  * Categories are created only in Manage Categories (owner) or by the
- * owner's CSV catalogue import. Adding/editing a product must pick an
- * existing category — an unknown name is rejected, never auto-created,
- * so the employee side cannot invent categories. Returns the existing
- * category's exact spelling.
+ * owner's CSV catalogue import. Adding/editing a product may pick an
+ * existing category or leave it blank (shown as a dash, filled later);
+ * an unknown name is rejected, never auto-created, so the employee
+ * side cannot invent categories. Returns the existing category's
+ * exact spelling, or '' when left blank.
  */
 export function requireExistingCategory(state: State, name: string): string {
   const clean = String(name || '').trim();
   const categories = allCategories(state);
-  if (!clean) {
-    if (categories.length) return categories[0];
-    throw new Error('No categories yet. Ask the owner to add a category in Manage Categories.');
-  }
+  if (!clean) return '';
   const existing = categories.find((c) => c.toLowerCase() === clean.toLowerCase());
   if (!existing) {
     throw new Error(`Category “${clean}” does not exist. Choose one from the list, or ask the owner to add it in Manage Categories.`);
@@ -562,8 +577,10 @@ export function requireExistingCategory(state: State, name: string): string {
 }
 
 export function addProduct(state: State, input: ProductInput): State {
+  // No field is compulsory: staff may not know every detail, but the
+  // stock must still go in. Missing details stay blank/0, show as a
+  // dash on the card, and can be filled later from Edit Product.
   const name = String(input.name || '').trim();
-  if (!name) throw new Error('Product name is required');
   const code = String(input.code || '').trim();
   assertUniqueProductCode(state, code);
   const clean: ProductInput = {
@@ -572,7 +589,7 @@ export function addProduct(state: State, input: ProductInput): State {
     category: requireExistingCategory(state, input.category),
     brand: String(input.brand || '').trim(),
     unit: String(input.unit || '').trim() || 'pcs',
-    sellingPrice: assertPositive(input.sellingPrice, 'Selling price'),
+    sellingPrice: assertNonNegative(input.sellingPrice, 'Selling price'),
     openingStock: assertNonNegative(input.openingStock, 'Opening stock'),
     openingCost: assertNonNegative(input.openingCost, 'Opening cost'),
   };
@@ -610,8 +627,8 @@ export function updateProduct(
   const clean: Partial<Product> = { ...patch };
   delete clean.id;
   if (clean.name !== undefined) {
+    // Name may be cleared back to blank (dash) and filled later.
     clean.name = String(clean.name || '').trim();
-    if (!clean.name) throw new Error('Product name is required');
   }
   if (clean.code !== undefined) {
     clean.code = String(clean.code || '').trim();
@@ -621,7 +638,7 @@ export function updateProduct(
   if (clean.brand !== undefined) clean.brand = String(clean.brand || '').trim();
   if (clean.unit !== undefined) clean.unit = String(clean.unit || '').trim() || 'pcs';
   if (clean.sellingPrice !== undefined) {
-    clean.sellingPrice = assertPositive(clean.sellingPrice, 'Selling price');
+    clean.sellingPrice = assertNonNegative(clean.sellingPrice, 'Selling price');
   }
   // Legacy per-product alert values (old backups/clients) are dropped:
   // the shop-wide Settings threshold is the only low-stock rule now.
@@ -734,11 +751,11 @@ export function addPurchase(state: State, input: PurchaseInput): { state: State;
   const items: PurchaseItem[] = input.items.map((it) => {
     const product = s.products.find((p) => p.id === it.productId);
     if (!product) throw new Error('One of the selected products no longer exists');
-    if (product.archived) throw new Error(`${product.name} is archived and cannot be purchased. Unarchive it by importing or ask the owner.`);
+    if (product.archived) throw new Error(`${productDisplayName(product)} is archived and cannot be purchased. Unarchive it by importing or ask the owner.`);
     const { qty, rate } = validateItemNumbers(product, it.qty, it.rate);
     return {
       productId: product.id,
-      productName: product.name,
+      productName: productBillLabel(product),
       qty,
       rate,
       amount: round2(qty * rate),
@@ -839,7 +856,7 @@ export function addSale(state: State, input: SaleInput): { state: State; sale: S
   for (const it of input.items) {
     const product = s.products.find((p) => p.id === it.productId);
     if (!product) throw new Error('One of the selected products no longer exists');
-    if (product.archived) throw new Error(`${product.name} is archived and cannot be sold`);
+    if (product.archived) throw new Error(`${productDisplayName(product)} is archived and cannot be sold`);
     const { qty, rate } = validateItemNumbers(product, it.qty, it.rate);
     const key = `${it.productId}|${rate}`;
     const prev = merged.get(key);
@@ -862,7 +879,7 @@ export function addSale(state: State, input: SaleInput): { state: State; sale: S
     return {
       id: uid('sitem'),
       productId: product.id,
-      productName: product.name,
+      productName: productBillLabel(product),
       qty: it.qty,
       rate: it.rate,
       amount: round2(it.qty * it.rate),
@@ -1615,7 +1632,7 @@ export function profitLoss(state: State, from: string, to: string): ProfitLoss {
   let cogs = 0;
   const byProduct = new Map<string, { name: string; qty: number; sales: number; profit: number }>();
   const byCategory = new Map<string, number>();
-  const catOf = new Map(state.products.map((p) => [p.id, p.category]));
+  const catOf = new Map(state.products.map((p) => [p.id, p.category.trim() || DASH]));
   for (const sale of sales) {
     // Spread bill discount proportionally so item profit adds up to gross profit.
     const factor = sale.subtotal > 0 ? sale.total / sale.subtotal : 1;
@@ -2074,7 +2091,7 @@ export function reorderListText(state: State): string {
   const lines = [`*Reorder list — ${state.settings.shopName}*`, fmtDate(todayStr()), '--------------------------'];
   if (low.length === 0) lines.push('All products are well stocked.');
   for (const p of low) {
-    lines.push(`${p.name}${p.code ? ` (${p.code})` : ''} — stock ${p.stock} ${p.unit}, order ${suggestedReorderQty(p, threshold)} ${p.unit}`);
+    lines.push(`${productDisplayName(p)}${p.code ? ` (${p.code})` : ''} — stock ${p.stock} ${p.unit}, order ${suggestedReorderQty(p, threshold)} ${p.unit}`);
   }
   return lines.join('\n');
 }
@@ -2358,7 +2375,17 @@ export function normalizeState(parsed: State): State {
     : DEFAULT_LOW_STOCK_THRESHOLD;
   // Old backups carry a per-product alert qty: ignore/drop it so the
   // shop-wide Settings threshold above is the only rule after restore.
-  for (const p of s.products) delete (p as unknown as Record<string, unknown>).lowStockQty;
+  for (const p of s.products) {
+    delete (p as unknown as Record<string, unknown>).lowStockQty;
+    // Incomplete products (details not entered yet) restore as-is:
+    // blank text and 0 prices show as a dash, never a forced default.
+    p.name = String(p.name || '');
+    p.code = String(p.code || '');
+    p.category = String(p.category || '');
+    p.brand = String(p.brand || '');
+    p.unit = String(p.unit || '').trim() || 'pcs';
+    p.sellingPrice = finiteNumber(p.sellingPrice) ? Math.max(0, p.sellingPrice) : 0;
+  }
 
   // Never reuse a bill/estimate number after restoring an older backup.
   const seqFrom = (numbers: string[], prefix: string) => numbers.reduce((max, value) => {
@@ -2429,10 +2456,10 @@ function buildEstimateItems(s: State, input: EstimateInput): EstimateItem[] {
   return [...merged.values()].map((it) => {
     const product = s.products.find((x) => x.id === it.productId);
     if (!product) throw new Error('One of the selected products no longer exists');
-    if (product.archived) throw new Error(`${product.name} is archived and cannot be added to an estimate`);
+    if (product.archived) throw new Error(`${productDisplayName(product)} is archived and cannot be added to an estimate`);
     const { qty, rate } = validateItemNumbers(product, it.qty, it.rate);
     return {
-      productId: product.id, productName: product.name,
+      productId: product.id, productName: productBillLabel(product),
       qty, rate, amount: round2(qty * rate),
     };
   });
@@ -2652,7 +2679,7 @@ export function updateSale(state: State, saleId: string, input: SaleInput): Stat
     const product = s.products.find((x) => x.id === it.productId);
     if (!product) throw new Error('One of the selected products no longer exists');
     if (product.archived && !wasOnBill.has(product.id)) {
-      throw new Error(`${product.name} is archived and cannot be sold`);
+      throw new Error(`${productDisplayName(product)} is archived and cannot be sold`);
     }
     const { qty, rate } = validateItemNumbers(product, it.qty, it.rate);
     const key = `${it.productId}|${rate}`;
@@ -2666,7 +2693,7 @@ export function updateSale(state: State, saleId: string, input: SaleInput): Stat
       && round2(x.rate) === round2(it.rate));
     return {
       id: oldLine?.id || uid('sitem'),
-      productId: product.id, productName: product.name, qty: it.qty,
+      productId: product.id, productName: productBillLabel(product), qty: it.qty,
       rate: it.rate, amount: round2(it.qty * it.rate),
       avgCost: oldCostByProduct.get(product.id) ?? product.avgCost,
     };
@@ -2771,11 +2798,11 @@ export function updatePurchase(state: State, purchaseId: string, input: Purchase
     const product = s.products.find((x) => x.id === it.productId);
     if (!product) throw new Error('One of the selected products no longer exists');
     if (product.archived && !wasOnBill.has(product.id)) {
-      throw new Error(`${product.name} is archived and cannot be purchased`);
+      throw new Error(`${productDisplayName(product)} is archived and cannot be purchased`);
     }
     const { qty, rate } = validateItemNumbers(product, it.qty, it.rate);
     return {
-      productId: product.id, productName: product.name, qty,
+      productId: product.id, productName: productBillLabel(product), qty,
       rate, amount: round2(qty * rate),
     };
   });
@@ -3164,7 +3191,9 @@ export function parseProductCsv(text: string): ImportRow[] {
   const headers = parsedRows[0].cells.map(
     (h) => HEADER_ALIASES[h.toLowerCase().trim()] || '',
   );
-  const hasHeader = headers.includes('name');
+  // A header row is any first row naming known columns — the name
+  // column itself is optional, like every other product detail.
+  const hasHeader = headers.some(Boolean);
   const dataRows = hasHeader ? parsedRows.slice(1) : parsedRows;
   const col = (cells: string[], key: string, fallbackIdx: number) => {
     const idx = hasHeader ? headers.indexOf(key) : fallbackIdx;
@@ -3183,23 +3212,24 @@ export function parseProductCsv(text: string): ImportRow[] {
       rowNumber,
       name: col(cells, 'name', 0).trim(),
       code: col(cells, 'code', 1).trim(),
-      category: col(cells, 'category', 2).trim() || 'Asian paints',
+      category: col(cells, 'category', 2).trim(),
       brand: col(cells, 'brand', 3).trim(),
       unit: UNIT_ALIASES[rawUnit.toLowerCase()] || rawUnit || 'pcs',
-      sellingPrice: toNum(col(cells, 'sellingPrice', 5)),
+      sellingPrice: toNum(col(cells, 'sellingPrice', 5) || '0'),
       openingStock: toNum(col(cells, 'openingStock', 6) || '0'),
       openingCost: toNum(col(cells, 'openingCost', 7) || '0'),
     };
     const extraCells = hasHeader
       ? cells.slice(headers.length).some((c) => c.trim())
       : cells.length > 9 && cells.slice(9).some((c) => c.trim()); // 9th col = legacy alert, ignored
-    if (hasHeader && !headers.includes('sellingPrice')) {
-      row.error = 'Selling price column is missing from the file header';
-    } else if (extraCells) {
+    // No column is compulsory: blank name/code/category/price import
+    // as blank (dash on the card) and can be filled later. Only
+    // unreadable or negative numbers are row errors.
+    if (extraCells) {
       row.error = 'Extra columns in this row — check commas/quotes in the sheet';
-    } else if (!row.name) row.error = 'Product name is missing';
-    else if (!(row.sellingPrice > 0)) row.error = 'Selling price must be more than 0';
-    else if ([row.openingStock, row.openingCost].some((n) => !(n >= 0))) {
+    } else if (!(row.sellingPrice >= 0)) {
+      row.error = 'Selling price cannot be negative or blank text';
+    } else if ([row.openingStock, row.openingCost].some((n) => !(n >= 0))) {
       row.error = 'Stock / cost cannot be negative or blank text';
     }
     const codeKey = row.code.toLowerCase();
@@ -3244,11 +3274,11 @@ export function importProducts(
         summary.errors.push({ rowNumber: row.rowNumber, name: row.name, error: row.error });
         continue;
       }
-      // Re-validate even if rows came from somewhere other than the parser.
-      assertPositive(row.sellingPrice, 'Selling price');
+      // Re-validate even if rows came from somewhere other than the
+      // parser. Blank details are fine; negative numbers are not.
+      assertNonNegative(row.sellingPrice, 'Selling price');
       assertNonNegative(row.openingStock, 'Opening stock');
       assertNonNegative(row.openingCost, 'Opening cost');
-      if (!String(row.name || '').trim()) throw new Error('Product name is missing');
 
       const codeKey = String(row.code || '').trim().toLowerCase();
       if (codeKey && seenCodes.has(codeKey)) {
@@ -3261,8 +3291,11 @@ export function importProducts(
       if (codeKey) seenCodes.add(codeKey);
       // Owner CSV catalogue import is the one bulk path that may create
       // categories named in the sheet (Add Product cannot). The import
-      // screen and the import_products RPC are owner-only.
-      s = addCategory(s, String(row.category || '').trim() || 'Asian paints');
+      // screen and the import_products RPC are owner-only. A blank
+      // category stays blank — dash on the card, fill later.
+      if (String(row.category || '').trim()) {
+        s = addCategory(s, String(row.category).trim());
+      }
       const existing = codeKey
         ? s.products.find((x) => x.code.trim().toLowerCase() === codeKey)
         : undefined;
@@ -3272,9 +3305,14 @@ export function importProducts(
       }
       if (existing && mode === 'update') {
         const delta = round2(row.openingStock - existing.stock);
+        // Blank cells in an update sheet never wipe details already
+        // known — they only fill/overwrite what the sheet provides.
         s = updateProduct(s, existing.id, {
-          name: row.name, category: row.category, brand: row.brand, unit: row.unit,
-          sellingPrice: row.sellingPrice,
+          name: row.name.trim() || existing.name,
+          category: row.category.trim() || existing.category,
+          brand: row.brand.trim() || existing.brand,
+          unit: row.unit.trim() || existing.unit,
+          sellingPrice: row.sellingPrice > 0 ? row.sellingPrice : existing.sellingPrice,
           avgCost: row.openingCost > 0 ? row.openingCost : existing.avgCost,
           stock: row.openingStock, archived: false,
         }, { allowStockFields: true });

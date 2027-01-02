@@ -83,6 +83,13 @@ DEEP PAINTS, AQ, BIRLA, BRUSH); fresh 0001 already contains them.
 > new app build** (the new build reads the return tables; until 0009
 > runs it will show a plain "run migration 0009" message). Fresh 0001
 > already contains this — skip 0009.
+> If 0001 was run before the optional-product-fields update, also run
+> `supabase/migrations/0010_optional_product_fields.sql` once (after
+> 0003–0009): **no Add Product field is compulsory** — name, code,
+> category and selling price may be left blank (dash on the card,
+> filled later from Edit). **Run 0010 before deploying the new app
+> build**, or saving a blank-detail product will be rejected by the
+> old database checks. Fresh 0001 already contains this — skip 0010.
 
 This creates every table with Row Level Security, owner-only cost tables,
 and the server functions that calculate stock, average price, dues and

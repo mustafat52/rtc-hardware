@@ -331,7 +331,7 @@ export function rowsToState(rows: {
         id: str(r.id),
         name: str(r.name),
         code: str(r.code),
-        category: str(r.category) || 'Asian paints',
+        category: str(r.category), // blank stays blank — dash on the card
         brand: str(r.brand),
         unit: str(r.unit) || 'pcs',
         sellingPrice: num(r.selling_price),
@@ -775,7 +775,7 @@ export function createBackend(config: BackendConfig): BackendApi {
         .from('products')
         .update({
           name: patch.name.trim(), code: patch.code.trim(),
-          category: patch.category.trim() || 'Asian paints',
+          category: patch.category.trim(),
           brand: patch.brand.trim(), unit: patch.unit.trim() || 'pcs',
           selling_price: patch.sellingPrice,
         })
