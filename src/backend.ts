@@ -170,7 +170,7 @@ export async function signInPasswordOnly<T>(
         if (i < PASSWORD_LOGIN_ACCOUNTS.length - 1) continue;
         throw new Error('Wrong password, try again');
       }
-      if (kind === 'switched-off') throw new Error('Login is switched off. Ask the owner.');
+      if (kind === 'switched-off') throw new Error('Login is switched off.');
       if (kind === 'not-activated') throw new Error('This login is not activated yet. Ask the owner.');
       if (kind === 'network') throw new Error('No connection. Check the internet and try again.');
       if (kind === 'rate-limit') throw new Error('Too many tries. Wait a minute and try again.');
