@@ -59,6 +59,7 @@ create table if not exists public.shop_settings (
   default_low_stock numeric(12,2) not null default 10 check (default_low_stock >= 0),
   next_bill_seq int not null default 1 check (next_bill_seq >= 1),
   next_estimate_seq int not null default 1 check (next_estimate_seq >= 1),
+  next_return_seq int not null default 1 check (next_return_seq >= 1),
   receipt_size text not null default 'a4' check (receipt_size in ('a4', '80mm', '58mm')),
   last_backup_at date,
   setup_dismissed boolean not null default false,
@@ -319,8 +320,10 @@ create table if not exists public.payments (
   date date not null default current_date,
   amount numeric(12,2) not null check (amount > 0),
   mode text not null default 'Cash'
-    check (mode in ('Cash', 'UPI', 'Card', 'Bank Transfer')),
+    check (mode in ('Cash', 'UPI', 'Card', 'Bank Transfer',
+                    'Sales Return', 'Customer Advance')),
   note text not null default '',
+  return_id uuid,
   created_by uuid references public.profiles (id),
   created_by_name text not null default '',
   created_at timestamptz not null default now()
@@ -332,7 +335,7 @@ create table if not exists public.stock_movements (
   id uuid primary key default gen_random_uuid(),
   product_id uuid not null references public.products (id),
   date date not null default current_date,
-  type text not null check (type in ('opening','purchase','sale','adjustment','void-purchase','void-sale')),
+  type text not null check (type in ('opening','purchase','sale','adjustment','void-purchase','void-sale','sales-return','void-sales-return')),
   qty numeric(12,2) not null,
   ref text not null default '',
   note text not null default '',
@@ -546,6 +549,686 @@ create trigger trg_products_category
 before insert or update of category, code, name, brand, unit
 on public.products
 for each row execute function public.ensure_product_category();
+
+-- ---------------------------------------------------------------- sales returns
+-- Customer brings back part/all of an order: stock re-added at the
+-- original cost snapshot (average cost unchanged), credit = billed rate
+-- less the proportional share of the order discount, settled by
+-- adjusting dues (excess = customer advance) or refunding now.
+alter table public.shop_settings
+  add column if not exists next_return_seq int not null default 1;
+
+create table if not exists public.sales_returns (
+  id uuid primary key default gen_random_uuid(),
+  return_no text not null unique,
+  sale_id uuid not null references public.sales (id),
+  bill_no text not null,
+  customer_id uuid references public.customers (id),
+  customer_name text not null,
+  customer_phone text not null default '',
+  date date not null default current_date,
+  subtotal numeric(12,2) not null default 0 check (subtotal >= 0),
+  discount_share numeric(12,2) not null default 0 check (discount_share >= 0),
+  total numeric(12,2) not null default 0 check (total >= 0),
+  settlement text not null default 'adjust' check (settlement in ('adjust','refund')),
+  adjusted_amount numeric(12,2) not null default 0 check (adjusted_amount >= 0),
+  refund_amount numeric(12,2) not null default 0 check (refund_amount >= 0),
+  refund_mode text not null default '',
+  advance_amount numeric(12,2) not null default 0 check (advance_amount >= 0),
+  reason text not null default '',
+  status text not null default 'active' check (status in ('active','deleted')),
+  created_by uuid references public.profiles (id),
+  created_by_name text not null default '',
+  created_at timestamptz not null default now(),
+  edited_at timestamptz,
+  deleted_at timestamptz
+);
+
+create table if not exists public.sales_return_items (
+  id uuid primary key default gen_random_uuid(),
+  seq bigint generated always as identity,
+  return_id uuid not null references public.sales_returns (id) on delete cascade,
+  sale_item_id uuid references public.sale_items (id),
+  product_id uuid references public.products (id),
+  product_name text not null,
+  qty numeric(12,2) not null check (qty > 0),
+  rate numeric(12,2) not null check (rate >= 0),
+  amount numeric(12,2) not null check (amount >= 0),
+  net_amount numeric(12,2) not null default 0 check (net_amount >= 0)
+);
+
+-- Cost snapshots owner-only, same as sale_item_costs.
+create table if not exists public.sales_return_item_costs (
+  return_item_id uuid primary key references public.sales_return_items (id) on delete cascade,
+  product_id uuid references public.products (id),
+  avg_cost numeric(12,2) not null default 0 check (avg_cost >= 0)
+);
+
+create index if not exists idx_sales_returns_date on public.sales_returns (date);
+create index if not exists idx_sales_returns_sale on public.sales_returns (sale_id);
+create index if not exists idx_sales_returns_customer on public.sales_returns (customer_id);
+create index if not exists idx_sales_return_items_return on public.sales_return_items (return_id);
+create index if not exists idx_sales_return_items_product on public.sales_return_items (product_id);
+create index if not exists idx_sales_return_items_seq on public.sales_return_items (seq);
+
+-- Return-adjustment rows live in payments (so every due figure updates)
+-- with non-cash modes; widen the mode check and link them to the return.
+alter table public.payments
+  add column if not exists return_id uuid references public.sales_returns (id);
+do $$ begin
+  alter table public.payments
+    add constraint payments_return_fk
+    foreign key (return_id) references public.sales_returns (id);
+exception when duplicate_object then null;
+end $$;
+alter table public.payments drop constraint if exists payments_mode_check;
+alter table public.payments add constraint payments_mode_check
+  check (mode in ('Cash','UPI','Card','Bank Transfer','Sales Return','Customer Advance'));
+create index if not exists idx_payments_return on public.payments (return_id);
+
+alter table public.stock_movements drop constraint if exists stock_movements_type_check;
+alter table public.stock_movements add constraint stock_movements_type_check
+  check (type in ('opening','purchase','sale','adjustment','void-purchase',
+                  'void-sale','sales-return','void-sales-return'));
+
+alter table public.sales_returns enable row level security;
+alter table public.sales_return_items enable row level security;
+alter table public.sales_return_item_costs enable row level security;
+drop policy if exists sales_returns_select on public.sales_returns;
+create policy sales_returns_select on public.sales_returns
+  for select to authenticated using (public.is_active_user());
+drop policy if exists sales_return_items_select on public.sales_return_items;
+create policy sales_return_items_select on public.sales_return_items
+  for select to authenticated using (public.is_active_user());
+drop policy if exists sales_return_item_costs_owner on public.sales_return_item_costs;
+create policy sales_return_item_costs_owner on public.sales_return_item_costs
+  for select to authenticated using (public.is_owner());
+revoke all on public.sales_returns, public.sales_return_items,
+  public.sales_return_item_costs from anon, authenticated;
+grant select on public.sales_returns, public.sales_return_items to authenticated;
+grant select on public.sales_return_item_costs to authenticated;
+
+-- Advance / refund-payable balance held for a customer.
+create or replace function public.customer_advance_balance(p_customer_id uuid)
+returns numeric
+language sql stable security definer set search_path = ''
+as $$
+  select round(
+    coalesce((select sum(advance_amount) from public.sales_returns
+              where customer_id = p_customer_id and status = 'active'), 0)
+    - coalesce((select sum(amount) from public.payments
+                where party_type = 'customer' and party_id = p_customer_id
+                  and mode = 'Customer Advance'), 0), 2);
+$$;
+revoke all on function public.customer_advance_balance(uuid)
+  from public, anon, authenticated;
+
+-- Shared return computation: validates lines against sold-minus-returned
+-- and prices the credit with the proportional discount share, computed
+-- cumulatively so full return (in parts) credits exactly the order total.
+-- Returns jsonb {items:[...], subtotal, discountShare, total}.
+create or replace function public.compute_sales_return(
+  p_sale public.sales, p_items jsonb, p_exclude_return_id uuid default null
+) returns jsonb
+language plpgsql stable security definer set search_path = ''
+as $$
+declare
+  v_row record;
+  v_line record;
+  v_items jsonb := '[]'::jsonb;
+  v_subtotal numeric := 0;
+  v_prev_gross numeric;
+  v_prev_net numeric;
+  v_factor numeric;
+  v_total numeric;
+  v_allocated numeric := 0;
+  v_net numeric;
+  v_count int;
+  v_idx int := 0;
+begin
+  if p_items is null or jsonb_typeof(p_items) <> 'array'
+     or jsonb_array_length(p_items) = 0 then
+    raise exception 'Enter return qty for at least one item';
+  end if;
+  select count(*) into v_count
+  from jsonb_array_elements(p_items) e
+  where coalesce((e->>'qty')::numeric, 0) > 0;
+  if v_count = 0 then
+    raise exception 'Enter return qty for at least one item';
+  end if;
+
+  for v_row in
+    select (e->>'productId')::uuid as product_id,
+           (e->>'rate')::numeric as rate,
+           sum((e->>'qty')::numeric) as qty
+    from jsonb_array_elements(p_items) e
+    where coalesce((e->>'qty')::numeric, 0) > 0
+    group by 1, 2
+  loop
+    select si.id as sale_item_id, si.product_name, si.qty as sold_qty,
+           coalesce((select sum(ri.qty)
+                     from public.sales_return_items ri
+                     join public.sales_returns r on r.id = ri.return_id
+                     where r.sale_id = p_sale.id and r.status = 'active'
+                       and (p_exclude_return_id is null or r.id <> p_exclude_return_id)
+                       and ri.product_id = si.product_id
+                       and round(ri.rate, 2) = round(si.rate, 2)), 0) as returned_qty,
+           coalesce((select avg_cost from public.sale_item_costs
+                     where sale_item_id = si.id), 0) as avg_cost
+    into v_line
+    from public.sale_items si
+    where si.sale_id = p_sale.id and si.product_id = v_row.product_id
+      and round(si.rate, 2) = round(v_row.rate, 2)
+    limit 1;
+    if not found then
+      raise exception 'One of the returned items is not on this order';
+    end if;
+    if round(v_row.qty, 2) > round(v_line.sold_qty - v_line.returned_qty, 2) + 0.001 then
+      raise exception 'Only % of % can still be returned on this order (sold %, already returned %).',
+        round(v_line.sold_qty - v_line.returned_qty, 2), v_line.product_name,
+        v_line.sold_qty, v_line.returned_qty;
+    end if;
+    v_subtotal := v_subtotal + round(v_row.qty * v_row.rate, 2);
+    v_items := v_items || jsonb_build_object(
+      'saleItemId', v_line.sale_item_id,
+      'productId', v_row.product_id,
+      'productName', v_line.product_name,
+      'qty', round(v_row.qty, 2),
+      'rate', v_row.rate,
+      'amount', round(v_row.qty * v_row.rate, 2),
+      'avgCost', v_line.avg_cost);
+  end loop;
+  v_subtotal := round(v_subtotal, 2);
+
+  select coalesce(sum(subtotal), 0), coalesce(sum(total), 0)
+  into v_prev_gross, v_prev_net
+  from public.sales_returns
+  where sale_id = p_sale.id and status = 'active'
+    and (p_exclude_return_id is null or id <> p_exclude_return_id);
+  v_factor := case when p_sale.subtotal > 0
+                   then p_sale.total / p_sale.subtotal else 1 end;
+  v_total := round(round((v_prev_gross + v_subtotal) * v_factor, 2) - v_prev_net, 2);
+
+  -- Per-line net amounts; last line takes the rounding remainder.
+  for v_row in select value as item from jsonb_array_elements(v_items) loop
+    v_idx := v_idx + 1;
+    if v_idx = jsonb_array_length(v_items) then
+      v_net := round(v_total - v_allocated, 2);
+    else
+      v_net := round((v_row.item->>'amount')::numeric * v_factor, 2);
+      v_allocated := round(v_allocated + v_net, 2);
+    end if;
+    v_items := jsonb_set(v_items, array[(v_idx - 1)::text, 'netAmount'],
+                         to_jsonb(v_net));
+  end loop;
+
+  return jsonb_build_object(
+    'items', v_items,
+    'subtotal', v_subtotal,
+    'discountShare', round(v_subtotal - v_total, 2),
+    'total', v_total);
+end;
+$$;
+revoke all on function public.compute_sales_return(public.sales, jsonb, uuid)
+  from public, anon, authenticated;
+
+-- Settlement shared by create/edit: adjust dues (this order first, then
+-- oldest) with 'Sales Return' payment rows, excess as advance; or refund.
+create or replace function public.settle_sales_return(
+  p_return_id uuid, p_settlement text, p_refund_mode text, p_actor public.profiles
+) returns void
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_ret public.sales_returns;
+  v_bill record;
+  v_remaining numeric;
+  v_alloc numeric;
+  v_due numeric;
+begin
+  select * into v_ret from public.sales_returns where id = p_return_id for update;
+  if p_settlement = 'refund' then
+    if coalesce(p_refund_mode, '') not in ('Cash','UPI','Card','Bank Transfer') then
+      raise exception 'Choose how the refund was given (Cash, UPI, Card or Bank Transfer)';
+    end if;
+    update public.sales_returns set
+      settlement = 'refund', adjusted_amount = 0, advance_amount = 0,
+      refund_amount = total, refund_mode = p_refund_mode
+    where id = p_return_id;
+    return;
+  elsif p_settlement <> 'adjust' then
+    raise exception 'Choose adjust against due or refund now';
+  end if;
+
+  v_remaining := v_ret.total;
+  perform 1 from public.sales
+  where customer_id = v_ret.customer_id and status = 'active'
+  order by date, created_at for update;
+  for v_bill in
+    select b.id, b.bill_no,
+           greatest(b.total - b.paid - coalesce(pay.paid_later, 0), 0) as due
+    from public.sales b
+    left join (select bill_id, sum(amount) as paid_later
+               from public.payments group by bill_id) pay on pay.bill_id = b.id
+    where b.customer_id = v_ret.customer_id and b.status = 'active'
+      and greatest(b.total - b.paid - coalesce(pay.paid_later, 0), 0) > 0
+    order by (b.id = v_ret.sale_id) desc, b.date, b.created_at
+  loop
+    exit when v_remaining <= 0;
+    v_alloc := round(least(v_bill.due, v_remaining), 2);
+    if v_alloc <= 0 then continue; end if;
+    insert into public.payments
+      (party_type, party_id, party_name, bill_id, bill_no, date, amount,
+       mode, note, return_id, created_by, created_by_name)
+    values ('customer', v_ret.customer_id, v_ret.customer_name,
+            v_bill.id, v_bill.bill_no, v_ret.date, v_alloc,
+            'Sales Return',
+            'Sales return ' || v_ret.return_no || ' against ' || v_ret.bill_no,
+            p_return_id, p_actor.id, p_actor.username);
+    v_remaining := round(v_remaining - v_alloc, 2);
+  end loop;
+  update public.sales_returns set
+    settlement = 'adjust',
+    adjusted_amount = round(total - v_remaining, 2),
+    advance_amount = v_remaining,
+    refund_amount = 0, refund_mode = ''
+  where id = p_return_id;
+end;
+$$;
+revoke all on function public.settle_sales_return(uuid, text, text, public.profiles)
+  from public, anon, authenticated;
+
+create or replace function public.create_sales_return(
+  p_sale_id uuid, p_date date, p_items jsonb, p_settlement text,
+  p_refund_mode text, p_reason text, p_request_id uuid default null
+) returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_me public.profiles;
+  v_sale public.sales;
+  v_computed jsonb;
+  v_item jsonb;
+  v_return_id uuid;
+  v_return_item_id uuid;
+  v_return_no text;
+  v_seq int;
+  v_product public.products;
+  v_movement uuid;
+  v_payload jsonb := jsonb_build_object(
+    'saleId', p_sale_id, 'date', p_date, 'items', p_items,
+    'settlement', p_settlement, 'refundMode', p_refund_mode,
+    'reason', p_reason);
+  v_existing jsonb;
+begin
+  v_me := public.require_active();
+  v_existing := public.idempotency_lookup(p_request_id, 'create_sales_return', v_payload);
+  if v_existing is not null then return v_existing; end if;
+  select * into v_sale from public.sales where id = p_sale_id for update;
+  if not found then raise exception 'Order not found'; end if;
+  if v_sale.status <> 'active' then
+    raise exception 'Items can be returned only against an active order';
+  end if;
+  if coalesce(p_date, current_date) < v_sale.date then
+    raise exception 'Return date cannot be before the order date';
+  end if;
+  perform 1 from public.products p
+  where p.id in (select (e->>'productId')::uuid from jsonb_array_elements(p_items) e)
+  order by p.id for update;
+
+  v_computed := public.compute_sales_return(v_sale, p_items, null);
+
+  loop
+    update public.shop_settings
+    set next_return_seq = next_return_seq + 1
+    where id = 1
+    returning next_return_seq - 1 into v_seq;
+    v_return_no := 'RET-' || lpad(v_seq::text, 4, '0');
+    exit when not exists (
+      select 1 from public.sales_returns where return_no = v_return_no);
+  end loop;
+
+  insert into public.sales_returns
+    (return_no, sale_id, bill_no, customer_id, customer_name,
+     customer_phone, date, subtotal, discount_share, total, settlement,
+     reason, created_by, created_by_name)
+  values
+    (v_return_no, v_sale.id, v_sale.bill_no, v_sale.customer_id,
+     v_sale.customer_name, v_sale.customer_phone,
+     coalesce(p_date, current_date),
+     (v_computed->>'subtotal')::numeric,
+     (v_computed->>'discountShare')::numeric,
+     (v_computed->>'total')::numeric,
+     coalesce(p_settlement, 'adjust'),
+     trim(coalesce(p_reason, '')), v_me.id, v_me.username)
+  returning id into v_return_id;
+
+  for v_item in select value from jsonb_array_elements(v_computed->'items') loop
+    insert into public.sales_return_items
+      (return_id, sale_item_id, product_id, product_name, qty, rate,
+       amount, net_amount)
+    values (v_return_id, (v_item->>'saleItemId')::uuid,
+            (v_item->>'productId')::uuid, v_item->>'productName',
+            (v_item->>'qty')::numeric, (v_item->>'rate')::numeric,
+            (v_item->>'amount')::numeric, (v_item->>'netAmount')::numeric)
+    returning id into v_return_item_id;
+    insert into public.sales_return_item_costs
+      (return_item_id, product_id, avg_cost)
+    values (v_return_item_id, (v_item->>'productId')::uuid,
+            coalesce((v_item->>'avgCost')::numeric, 0));
+
+    update public.products
+    set stock = round(stock + (v_item->>'qty')::numeric, 2),
+        updated_at = now()
+    where id = (v_item->>'productId')::uuid
+    returning * into v_product;
+    insert into public.stock_movements
+      (product_id, date, type, qty, ref, note, balance_after, created_by)
+    values (v_product.id, coalesce(p_date, current_date), 'sales-return',
+            (v_item->>'qty')::numeric,
+            'Sales return ' || v_return_no || ' against ' || v_sale.bill_no,
+            trim(coalesce(p_reason, '')), v_product.stock, v_me.id)
+    returning id into v_movement;
+    insert into public.movement_rates (movement_id, rate)
+    values (v_movement, (v_item->>'rate')::numeric);
+  end loop;
+
+  perform public.settle_sales_return(
+    v_return_id, coalesce(p_settlement, 'adjust'),
+    coalesce(p_refund_mode, ''), v_me);
+
+  perform public.idempotency_store(
+    p_request_id, 'create_sales_return', v_payload,
+    jsonb_build_object('id', v_return_id, 'returnNo', v_return_no), v_me.id);
+  return jsonb_build_object('id', v_return_id, 'returnNo', v_return_no);
+end;
+$$;
+
+create or replace function public.delete_sales_return(p_return_id uuid)
+returns void
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_me public.profiles;
+  v_ret public.sales_returns;
+  v_row record;
+  v_product public.products;
+  v_movement uuid;
+  v_old_items jsonb;
+begin
+  v_me := public.require_owner();
+  select * into v_ret from public.sales_returns
+  where id = p_return_id for update;
+  if not found or v_ret.status <> 'active' then
+    raise exception 'Sales return not found';
+  end if;
+  if v_ret.customer_id is not null and v_ret.advance_amount > 0
+     and public.customer_advance_balance(v_ret.customer_id)
+         < v_ret.advance_amount - 0.001 then
+    raise exception 'This return''s advance has already been used against a due. It cannot be deleted now.';
+  end if;
+  perform 1 from public.products p
+  where p.id in (select product_id from public.sales_return_items
+                 where return_id = p_return_id)
+  order by p.id for update;
+  for v_row in
+    select product_id, sum(qty) as qty, max(rate) as rate
+    from public.sales_return_items
+    where return_id = p_return_id and product_id is not null
+    group by product_id
+  loop
+    select * into v_product from public.products where id = v_row.product_id;
+    if v_product.stock < v_row.qty then
+      raise exception 'Cannot delete: only % % of % left, but this return added %. Some returned stock is already sold.',
+        v_product.stock, v_product.unit, v_product.name, v_row.qty;
+    end if;
+  end loop;
+
+  update public.sales_returns
+  set status = 'deleted', deleted_at = now()
+  where id = p_return_id;
+  delete from public.payments where return_id = p_return_id;
+
+  for v_row in
+    select product_id, sum(qty) as qty, max(rate) as rate
+    from public.sales_return_items
+    where return_id = p_return_id and product_id is not null
+    group by product_id
+  loop
+    update public.products
+    set stock = round(stock - v_row.qty, 2), updated_at = now()
+    where id = v_row.product_id
+    returning * into v_product;
+    insert into public.stock_movements
+      (product_id, date, type, qty, ref, note, balance_after, created_by)
+    values (v_row.product_id, current_date, 'void-sales-return', -v_row.qty,
+            'Sales return deleted ' || v_ret.return_no
+              || ' against ' || v_ret.bill_no,
+            '', v_product.stock, v_me.id)
+    returning id into v_movement;
+    insert into public.movement_rates (movement_id, rate)
+    values (v_movement, v_row.rate);
+  end loop;
+end;
+$$;
+
+create or replace function public.update_sales_return(
+  p_return_id uuid, p_date date, p_items jsonb, p_settlement text,
+  p_refund_mode text, p_reason text
+) returns void
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_me public.profiles;
+  v_ret public.sales_returns;
+  v_sale public.sales;
+  v_computed jsonb;
+  v_item jsonb;
+  v_return_item_id uuid;
+  v_row record;
+  v_product public.products;
+  v_movement uuid;
+  v_old_items jsonb;
+begin
+  v_me := public.require_owner();
+  select * into v_ret from public.sales_returns
+  where id = p_return_id for update;
+  if not found or v_ret.status <> 'active' then
+    raise exception 'Sales return not found';
+  end if;
+  select * into v_sale from public.sales where id = v_ret.sale_id for update;
+  if not found or v_sale.status <> 'active' then
+    raise exception 'The order for this return is no longer active';
+  end if;
+  if coalesce(p_date, v_ret.date) < v_sale.date then
+    raise exception 'Return date cannot be before the order date';
+  end if;
+  perform 1 from public.products p
+  where p.id in (
+    select product_id from public.sales_return_items where return_id = p_return_id
+    union
+    select (e->>'productId')::uuid from jsonb_array_elements(p_items) e
+  ) order by p.id for update;
+
+  v_computed := public.compute_sales_return(v_sale, p_items, p_return_id);
+  select coalesce(jsonb_agg(jsonb_build_object(
+           'productId', product_id, 'qty', qty)), '[]'::jsonb)
+  into v_old_items
+  from (select product_id, sum(qty) as qty from public.sales_return_items
+        where return_id = p_return_id group by product_id) old_rows;
+
+  -- Stock moves only by old-vs-new difference; never below zero.
+  for v_row in
+    select coalesce(o.product_id, n.product_id) as product_id,
+           coalesce(n.qty, 0) - coalesce(o.qty, 0) as delta
+    from (select (e->>'productId')::uuid as product_id,
+                 sum((e->>'qty')::numeric) as qty
+          from jsonb_array_elements(v_old_items) e group by 1) o
+    full join (select (e->>'productId')::uuid as product_id,
+                      sum((e->>'qty')::numeric) as qty
+               from jsonb_array_elements(v_computed->'items') e
+               group by 1) n on n.product_id = o.product_id
+  loop
+    select * into v_product from public.products where id = v_row.product_id;
+    if found and round(v_product.stock + v_row.delta, 2) < 0 then
+      raise exception 'Cannot save: % stock would go below 0. Some returned stock is already sold.',
+        v_product.name;
+    end if;
+  end loop;
+
+  delete from public.payments where return_id = p_return_id;
+  delete from public.sales_return_items where return_id = p_return_id;
+
+  update public.sales_returns set
+    date = coalesce(p_date, date),
+    subtotal = (v_computed->>'subtotal')::numeric,
+    discount_share = (v_computed->>'discountShare')::numeric,
+    total = (v_computed->>'total')::numeric,
+    reason = trim(coalesce(p_reason, '')),
+    edited_at = now()
+  where id = p_return_id;
+
+  for v_item in select value from jsonb_array_elements(v_computed->'items') loop
+    insert into public.sales_return_items
+      (return_id, sale_item_id, product_id, product_name, qty, rate,
+       amount, net_amount)
+    values (p_return_id, (v_item->>'saleItemId')::uuid,
+            (v_item->>'productId')::uuid, v_item->>'productName',
+            (v_item->>'qty')::numeric, (v_item->>'rate')::numeric,
+            (v_item->>'amount')::numeric, (v_item->>'netAmount')::numeric)
+    returning id into v_return_item_id;
+    insert into public.sales_return_item_costs
+      (return_item_id, product_id, avg_cost)
+    values (v_return_item_id, (v_item->>'productId')::uuid,
+            coalesce((v_item->>'avgCost')::numeric, 0));
+  end loop;
+
+  perform public.settle_sales_return(
+    p_return_id, coalesce(p_settlement, 'adjust'),
+    coalesce(p_refund_mode, ''), v_me);
+  if v_ret.customer_id is not null
+     and public.customer_advance_balance(v_ret.customer_id) < -0.001 then
+    raise exception 'This return''s advance has already been used against a due, so it cannot be reduced this much.';
+  end if;
+
+  for v_row in
+    select coalesce(o.product_id, n.product_id) as product_id,
+           coalesce(n.qty, 0) - coalesce(o.qty, 0) as delta
+    from (select (e->>'productId')::uuid as product_id,
+                 sum((e->>'qty')::numeric) as qty
+          from jsonb_array_elements(v_old_items) e group by 1) o
+    full join (select (e->>'productId')::uuid as product_id,
+                      sum((e->>'qty')::numeric) as qty
+               from jsonb_array_elements(v_computed->'items') e
+               group by 1) n on n.product_id = o.product_id
+  loop
+    if round(v_row.delta, 2) = 0 then continue; end if;
+    update public.products
+    set stock = round(stock + v_row.delta, 2), updated_at = now()
+    where id = v_row.product_id
+    returning * into v_product;
+    if found then
+      insert into public.stock_movements
+        (product_id, date, type, qty, ref, note, balance_after, created_by)
+      values (v_row.product_id, coalesce(p_date, v_ret.date), 'sales-return',
+              round(v_row.delta, 2),
+              'Sales return edited ' || v_ret.return_no
+                || ' against ' || v_ret.bill_no,
+              '', v_product.stock, v_me.id);
+    end if;
+  end loop;
+end;
+$$;
+
+create or replace function public.apply_customer_advance(
+  p_customer_id uuid, p_amount numeric, p_date date default null,
+  p_request_id uuid default null
+) returns int
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_me public.profiles;
+  v_customer public.customers;
+  v_advance numeric;
+  v_due numeric;
+  v_remaining numeric := coalesce(p_amount, 0);
+  v_alloc numeric;
+  v_count int := 0;
+  v_bill record;
+  v_payload jsonb := jsonb_build_object(
+    'customerId', p_customer_id, 'amount', p_amount, 'date', p_date);
+  v_existing jsonb;
+begin
+  v_me := public.require_active();
+  v_existing := public.idempotency_lookup(
+    p_request_id, 'apply_customer_advance', v_payload);
+  if v_existing is not null then
+    return coalesce((v_existing->>'count')::int, 0);
+  end if;
+  select * into v_customer from public.customers
+  where id = p_customer_id for update;
+  if not found then raise exception 'Customer not found'; end if;
+  if v_remaining <= 0 then
+    raise exception 'Advance amount must be more than 0';
+  end if;
+  v_advance := public.customer_advance_balance(p_customer_id);
+  if v_remaining > v_advance + 0.001 then
+    raise exception 'Amount is more than the advance balance (%)', v_advance;
+  end if;
+  perform 1 from public.sales
+  where customer_id = p_customer_id and status = 'active'
+  order by date, created_at for update;
+  select coalesce(sum(greatest(b.total - b.paid
+             - coalesce(pay.paid_later, 0), 0)), 0)
+  into v_due
+  from public.sales b
+  left join (select bill_id, sum(amount) as paid_later
+             from public.payments group by bill_id) pay on pay.bill_id = b.id
+  where b.customer_id = p_customer_id and b.status = 'active';
+  if v_due <= 0 then
+    raise exception 'No due amount pending for this customer';
+  end if;
+  if v_remaining > v_due + 0.001 then
+    raise exception 'Amount is more than total due (%)', v_due;
+  end if;
+  for v_bill in
+    select b.id, b.bill_no,
+           greatest(b.total - b.paid - coalesce(pay.paid_later, 0), 0) as due
+    from public.sales b
+    left join (select bill_id, sum(amount) as paid_later
+               from public.payments group by bill_id) pay on pay.bill_id = b.id
+    where b.customer_id = p_customer_id and b.status = 'active'
+      and greatest(b.total - b.paid - coalesce(pay.paid_later, 0), 0) > 0
+    order by b.date, b.created_at
+  loop
+    exit when v_remaining <= 0;
+    v_alloc := round(least(v_bill.due, v_remaining), 2);
+    if v_alloc <= 0 then continue; end if;
+    insert into public.payments
+      (party_type, party_id, party_name, bill_id, bill_no, date, amount,
+       mode, note, created_by, created_by_name)
+    values ('customer', p_customer_id, v_customer.name, v_bill.id,
+            v_bill.bill_no, coalesce(p_date, current_date), v_alloc,
+            'Customer Advance', 'Advance adjusted against due',
+            v_me.id, v_me.username);
+    v_remaining := round(v_remaining - v_alloc, 2);
+    v_count := v_count + 1;
+  end loop;
+  perform public.idempotency_store(
+    p_request_id, 'apply_customer_advance', v_payload,
+    jsonb_build_object('count', v_count), v_me.id);
+  return v_count;
+end;
+$$;
+
+revoke all on function public.create_sales_return(uuid,date,jsonb,text,text,text,uuid) from public, anon;
+revoke all on function public.update_sales_return(uuid,date,jsonb,text,text,text) from public, anon;
+revoke all on function public.delete_sales_return(uuid) from public, anon;
+revoke all on function public.apply_customer_advance(uuid,numeric,date,uuid) from public, anon;
+grant execute on function public.create_sales_return(uuid,date,jsonb,text,text,text,uuid) to authenticated;
+grant execute on function public.update_sales_return(uuid,date,jsonb,text,text,text) to authenticated;
+grant execute on function public.delete_sales_return(uuid) to authenticated;
+grant execute on function public.apply_customer_advance(uuid,numeric,date,uuid) to authenticated;
 
 -- ================================================================ RLS
 alter table public.profiles enable row level security;
@@ -1338,6 +2021,10 @@ begin
   if not found or v_sale.status <> 'active' then
     raise exception 'Only an active sale can be voided';
   end if;
+  if exists (select 1 from public.sales_returns
+             where sale_id = p_sale_id and status = 'active') then
+    raise exception 'This order has a sales return against it. Delete the return first, then void the order.';
+  end if;
   perform 1 from public.products p
   where p.id in (select product_id from public.sale_items where sale_id = p_sale_id)
   order by p.id for update;
@@ -1806,6 +2493,10 @@ begin
   if not found or v_sale.status <> 'active' then
     raise exception 'Only an active order can be deleted';
   end if;
+  if exists (select 1 from public.sales_returns
+             where sale_id = p_sale_id and status = 'active') then
+    raise exception 'This order has a sales return against it. Delete the return first, then delete the order.';
+  end if;
   perform 1 from public.products p
   where p.id in (select product_id from public.sale_items where sale_id = p_sale_id)
   order by p.id for update;
@@ -1852,6 +2543,10 @@ begin
   select * into v_sale from public.sales where id = p_sale_id for update;
   if not found or v_sale.status <> 'active' then
     raise exception 'Only an active order can be edited';
+  end if;
+  if exists (select 1 from public.sales_returns
+             where sale_id = p_sale_id and status = 'active') then
+    raise exception 'This order has a sales return against it, so it cannot be edited. Delete the return first if the order itself was wrong.';
   end if;
   v_phone := public.normalize_party_phone(p_customer_phone);
   if v_phone = '' then
@@ -2326,6 +3021,9 @@ begin
     update public.estimates
     set customer_name = v_name, customer_phone = v_phone, updated_at = now()
     where customer_id = p_party_id;
+    update public.sales_returns
+    set customer_name = v_name, customer_phone = v_phone
+    where customer_id = p_party_id;
   else
     raise exception 'Invalid party type';
   end if;
@@ -2358,6 +3056,11 @@ begin
   end if;
   select count(*) into v_payments from public.payments
   where party_type = p_party_type and party_id = p_party_id;
+  if p_party_type = 'customer' and exists (
+    select 1 from public.sales_returns
+    where customer_id = p_party_id and status = 'active') then
+    raise exception 'Cannot delete: this customer has sales return(s) in history. Keep the record so dues and advance stay correct.';
+  end if;
   -- Payments on deleted/void bills remain historical collection records;
   -- they do not trap the party forever.
   if v_bills > 0 or v_estimates > 0 then
@@ -2461,6 +3164,9 @@ begin
   select * into v_payment from public.payments
   where id = p_payment_id for update;
   if not found then raise exception 'Payment not found'; end if;
+  if v_payment.mode in ('Sales Return', 'Customer Advance') then
+    raise exception 'This is a sales-return adjustment, not a cash payment. Edit the sales return instead.';
+  end if;
   if coalesce(p_amount, 0) <= 0 then
     raise exception 'Payment amount must be more than 0';
   end if;
@@ -2496,10 +3202,16 @@ $$;
 create or replace function public.delete_payment(p_payment_id uuid) returns void
 language plpgsql security definer set search_path = ''
 as $$
+declare v_mode text;
 begin
   perform public.require_owner();
-  delete from public.payments where id = p_payment_id;
+  select mode into v_mode from public.payments
+  where id = p_payment_id for update;
   if not found then raise exception 'Payment not found'; end if;
+  if v_mode in ('Sales Return', 'Customer Advance') then
+    raise exception 'This is a sales-return adjustment, not a cash payment. Delete the sales return instead.';
+  end if;
+  delete from public.payments where id = p_payment_id;
 end;
 $$;
 
@@ -2682,6 +3394,9 @@ begin
   end if;
   delete from public.idempotency_keys;
   delete from public.payments;
+  delete from public.sales_return_item_costs;
+  delete from public.sales_return_items;
+  delete from public.sales_returns;
   delete from public.estimate_items;
   delete from public.estimates;
   delete from public.sale_item_costs;
@@ -2697,7 +3412,8 @@ begin
   delete from public.customers;
   delete from public.suppliers;
   update public.shop_settings
-  set next_bill_seq = 1, next_estimate_seq = 1, setup_dismissed = false,
+  set next_bill_seq = 1, next_estimate_seq = 1, next_return_seq = 1,
+      setup_dismissed = false,
       last_backup_at = null, backup_nudge_dismissed_until = null
   where id = 1;
 end;
@@ -2756,9 +3472,21 @@ begin
   ) then
     raise exception 'This backup has duplicate order numbers. Nothing was restored.';
   end if;
+  if exists (
+    select 1 from (
+      select e->>'returnNo' as return_no
+      from jsonb_array_elements(coalesce(p_state->'salesReturns', '[]'::jsonb)) e
+      group by 1 having count(*) > 1
+    ) dup
+  ) then
+    raise exception 'This backup has duplicate sales return numbers. Nothing was restored.';
+  end if;
 
   delete from public.idempotency_keys;
   delete from public.payments;
+  delete from public.sales_return_item_costs;
+  delete from public.sales_return_items;
+  delete from public.sales_returns;
   delete from public.estimate_items;
   delete from public.estimates;
   delete from public.sale_item_costs;
@@ -2906,14 +3634,70 @@ begin
          coalesce(e->>'note', ''), v_me.id, coalesce(e->>'createdBy', '')
   from jsonb_array_elements(coalesce(p_state->'expenses', '[]'::jsonb)) e;
 
+
+  -- Sales returns (old backups have none). Inserted before payments,
+  -- whose return-adjustment rows reference them.
+  insert into public.sales_returns
+    (id, return_no, sale_id, bill_no, customer_id, customer_name,
+     customer_phone, date, subtotal, discount_share, total, settlement,
+     adjusted_amount, refund_amount, refund_mode, advance_amount, reason,
+     status, created_by, created_by_name)
+  select public.backup_uuid(e->>'id'), e->>'returnNo',
+         public.backup_uuid(e->>'saleId'), e->>'billNo',
+         case when e->>'customerId' is null then null
+              else public.backup_uuid(e->>'customerId') end,
+         coalesce(e->>'customerName', ''), coalesce(e->>'customerPhone', ''),
+         (e->>'date')::date,
+         coalesce((e->>'subtotal')::numeric, 0),
+         coalesce((e->>'discountShare')::numeric, 0),
+         coalesce((e->>'total')::numeric, 0),
+         coalesce(nullif(e->>'settlement', ''), 'adjust'),
+         coalesce((e->>'adjustedAmount')::numeric, 0),
+         coalesce((e->>'refundAmount')::numeric, 0),
+         coalesce(e->>'refundMode', ''),
+         coalesce((e->>'advanceAmount')::numeric, 0),
+         coalesce(e->>'reason', ''),
+         coalesce(nullif(e->>'status', ''), 'active'),
+         v_me.id, coalesce(e->>'createdBy', '')
+  from jsonb_array_elements(coalesce(p_state->'salesReturns', '[]'::jsonb)) e;
+
+  insert into public.sales_return_items
+    (id, return_id, sale_item_id, product_id, product_name, qty, rate,
+     amount, net_amount)
+  select public.backup_uuid((r->>'id') || ':' || ord::text),
+         public.backup_uuid(r->>'id'),
+         (select si.id from public.sale_items si
+          where si.sale_id = public.backup_uuid(r->>'saleId')
+            and si.product_id = public.backup_uuid(i->>'productId')
+            and round(si.rate, 2) = round((i->>'rate')::numeric, 2)
+          limit 1),
+         public.backup_uuid(i->>'productId'), i->>'productName',
+         (i->>'qty')::numeric, (i->>'rate')::numeric,
+         (i->>'amount')::numeric,
+         coalesce((i->>'netAmount')::numeric, (i->>'amount')::numeric)
+  from jsonb_array_elements(coalesce(p_state->'salesReturns', '[]'::jsonb)) r,
+       jsonb_array_elements(coalesce(r->'items', '[]'::jsonb))
+         with ordinality as t(i, ord);
+
+  insert into public.sales_return_item_costs (return_item_id, product_id, avg_cost)
+  select public.backup_uuid((r->>'id') || ':' || ord::text),
+         public.backup_uuid(i->>'productId'),
+         coalesce((i->>'avgCost')::numeric, 0)
+  from jsonb_array_elements(coalesce(p_state->'salesReturns', '[]'::jsonb)) r,
+       jsonb_array_elements(coalesce(r->'items', '[]'::jsonb))
+         with ordinality as t(i, ord);
+
   insert into public.payments
     (id, party_type, party_id, party_name, bill_id, bill_no, date, amount,
-     mode, note, created_by, created_by_name)
+     mode, note, return_id, created_by, created_by_name)
   select public.backup_uuid(e->>'id'), e->>'partyType',
          public.backup_uuid(e->>'partyId'), e->>'partyName',
          public.backup_uuid(e->>'billId'), e->>'billNo', (e->>'date')::date,
          (e->>'amount')::numeric, coalesce(nullif(e->>'mode', ''), 'Cash'),
-         coalesce(e->>'note', ''), v_me.id, ''
+         coalesce(e->>'note', ''),
+         case when e->>'returnId' is null then null
+              else public.backup_uuid(e->>'returnId') end,
+         v_me.id, ''
   from jsonb_array_elements(coalesce(p_state->'payments', '[]'::jsonb)) e;
 
   insert into public.stock_movements
@@ -2946,6 +3730,11 @@ begin
       coalesce((v_settings->>'nextEstimateSeq')::int, next_estimate_seq), 1,
       coalesce((select max((regexp_match(estimate_no, '(\d+)$'))[1]::int) + 1
                 from public.estimates), 1)
+    ),
+    next_return_seq = greatest(
+      coalesce((v_settings->>'nextReturnSeq')::int, next_return_seq), 1,
+      coalesce((select max((regexp_match(return_no, '(\d+)$'))[1]::int) + 1
+                from public.sales_returns), 1)
     ),
     receipt_size = case when v_settings->>'receiptSize' in ('a4','80mm','58mm')
                         then v_settings->>'receiptSize' else receipt_size end,
@@ -3025,7 +3814,8 @@ begin
       'profiles','shop_settings','products','product_costs','suppliers',
       'customers','purchases','purchase_items','sales','sale_items',
       'sale_item_costs','expenses','payments','stock_movements','categories',
-      'estimates','estimate_items'
+      'estimates','estimate_items','sales_returns','sales_return_items',
+      'sales_return_item_costs'
     ]
     loop
       if not exists (

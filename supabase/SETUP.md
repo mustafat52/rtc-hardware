@@ -74,6 +74,15 @@ DEEP PAINTS, AQ, BIRLA, BRUSH); fresh 0001 already contains them.
 > average price / stock value recompute on the server (past orders
 > keep their cost snapshot; employee login is rejected).
 > Fresh 0001 already contains this — skip 0008.
+> If 0001 was run before the sales-return update, also run
+> `supabase/migrations/0009_sales_returns.sql` once (after 0003, 0004,
+> 0005, 0006, 0007 and 0008): **Sales Returns** (RET-0001…) — return
+> part of an order, stock goes back, dues/advance/refund and profit
+> update on the server; employee can create a return at the counter,
+> only the owner can edit/delete one. **Run 0009 before deploying the
+> new app build** (the new build reads the return tables; until 0009
+> runs it will show a plain "run migration 0009" message). Fresh 0001
+> already contains this — skip 0009.
 
 This creates every table with Row Level Security, owner-only cost tables,
 and the server functions that calculate stock, average price, dues and

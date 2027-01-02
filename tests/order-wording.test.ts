@@ -121,8 +121,8 @@ describe('order wording and ORD- prefix', () => {
     expect(appSource).toContain("label: 'Orders'");
     expect(appSource).toContain('Convert to Order');
     expect(appSource).toContain('<Field label="Order prefix" hint="order numbers like ORD-0001">');
-    // Printed order AND printed estimate both carry the ESTIMATE heading.
-    expect(appSource.match(/<div className="doc-title">ESTIMATE<\/div>/g)).toHaveLength(2);
+    // Printed order, estimate AND sales return slip carry ESTIMATE heading.
+    expect(appSource.match(/<div className="doc-title">ESTIMATE<\/div>/g)).toHaveLength(3);
     // Only the internal settings key invoicePrefix may remain; never rendered.
     expect(appSource.replace(/invoicePrefix/g, '')).not.toMatch(/invoice/i);
     expect(appSource).not.toContain('INV-');

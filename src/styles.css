@@ -1118,3 +1118,27 @@ button.simple-row:active { background: #faf8f1; }
   .item-row.purchase-row .item-amount-label { text-align: left; }
   .item-row.purchase-row .item-amount-value { height: auto; }
 }
+
+/* ================= sales returns ================= */
+.order-row { gap: 10px; }
+.order-row-main {
+  flex: 1; min-width: 0; display: flex; justify-content: space-between;
+  align-items: center; gap: 12px; text-align: left;
+  background: none; border: 0; padding: 0; cursor: pointer;
+  font: inherit; color: inherit;
+}
+.order-row-main:hover { background: #faf8f1; }
+.return-qty-input { width: 92px; text-align: right; }
+.link-btn {
+  background: none; border: 0; padding: 0; cursor: pointer;
+  font: inherit; color: var(--green); font-weight: 700; text-decoration: underline;
+}
+@media (max-width: 640px) {
+  .order-row { flex-wrap: wrap; }
+  .return-qty-input { width: 76px; }
+}
+
+.table-wrap { max-width: 100%; }
+@media (max-width: 640px) {
+  .return-qty-input { width: 62px; padding-left: 8px; padding-right: 8px; }
+}

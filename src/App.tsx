@@ -9,6 +9,17 @@ import {
   addProduct,
   addPurchase,
   addSale,
+  addSalesReturn,
+  activeReturnsForSale,
+  activeSalesReturns,
+  applyCustomerAdvance,
+  customerAdvance,
+  deleteSalesReturn,
+  netOrderTotal,
+  orderReturnStatus,
+  returnableLines,
+  returnShareText,
+  updateSalesReturn,
   adjustStock,
   archiveProduct,
   billDue,
@@ -89,7 +100,9 @@ import {
   type ReceiptSize,
   type Estimate,
   type Purchase,
+  type ReturnSettlement,
   type Sale,
+  type SalesReturn,
   type State,
   type User,
 } from './store';
@@ -526,6 +539,7 @@ const isBackendMode = backendConfig.mode === 'backend';
 const VIEW_NAMES = new Set([
   'dashboard', 'more', 'products', 'product', 'purchases', 'purchase-new',
   'purchase', 'sales', 'estimates', 'estimate', 'sale-new', 'sale',
+  'returns', 'return', 'return-new', 'return-edit',
   'expenses', 'customers', 'customer', 'suppliers', 'supplier',
   'reports', 'users', 'settings',
 ]);
@@ -1033,6 +1047,7 @@ export default function App() {
     { name: 'products', label: 'Products / Stock', icon: '▦' },
     { name: 'sale-new', label: 'New Order', icon: '🧾' },
     { name: 'sales', label: 'Orders', icon: '₹' },
+    { name: 'returns', label: 'Sales Returns', icon: '↩' },
     { name: 'estimates', label: 'Estimates', icon: '✧' },
     { name: 'purchase-new', label: 'New Purchase', icon: '⇥' },
     { name: 'purchases', label: 'Purchases', icon: '⇤' },
@@ -1046,7 +1061,8 @@ export default function App() {
   const visibleNav = navItems.filter((n) => !n.ownerOnly || isOwner);
   const activeNav =
     view.name === 'product' ? 'products'
-    : view.name === 'sale' ? 'sales'
+    : view.name === 'sale' || view.name === 'return-new' ? 'sales'
+    : view.name === 'return' || view.name === 'return-edit' ? 'returns'
     : view.name === 'estimate' ? 'estimates'
     : view.name === 'purchase' ? 'purchases'
     : view.name === 'customer' ? 'customers'
@@ -1151,7 +1167,9 @@ function GlobalSearch({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
   const purchases = [...state.purchases].sort((a, b) => b.date.localeCompare(a.date))
     .filter((x) => x.status !== 'deleted')
     .filter((x) => match(x.billNo, x.supplierName)).slice(0, 4);
-  const nothing = query && !products.length && !customers.length && !suppliers.length && !sales.length && !estimates.length && !purchases.length;
+  const returns = [...activeSalesReturns(state)].sort((a, b) => b.date.localeCompare(a.date))
+    .filter((x) => match(x.returnNo, x.billNo, x.customerName, x.customerPhone)).slice(0, 4);
+  const nothing = query && !products.length && !customers.length && !suppliers.length && !sales.length && !estimates.length && !purchases.length && !returns.length;
 
   const jump = (name: string, param?: string) => { onClose(); go(name, param); };
   const firstResult = products[0]
@@ -1161,6 +1179,7 @@ function GlobalSearch({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
     : sales[0] ? () => jump('sale', sales[0].id)
     : estimates[0] ? () => jump('estimate', estimates[0].id)
     : purchases[0] ? () => jump('purchase', purchases[0].id)
+    : returns[0] ? () => jump('return', returns[0].id)
     : null;
 
   return (
@@ -1235,6 +1254,17 @@ function GlobalSearch({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
               ))}
             </>
           )}
+          {returns.length > 0 && (
+            <>
+              <div className="search-group">Sales Returns</div>
+              {returns.map((x) => (
+                <button key={x.id} className="list-row" onClick={() => jump('return', x.id)}>
+                  <span><span className="strong">{x.returnNo}</span> · {x.customerName}<br /><span className="muted small">against Order {x.billNo} · {fmtDate(x.date)}</span></span>
+                  <span className="strong">{fmtMoney(x.total)}</span>
+                </button>
+              ))}
+            </>
+          )}
           {purchases.length > 0 && (
             <>
               <div className="search-group">Purchases</div>
@@ -1285,6 +1315,10 @@ function CurrentView({
     case 'estimate': return <EstimateDetail ctx={ctx} id={view.param || ''} />;
     case 'sale-new': return <SaleNew ctx={ctx} prefill={view.data} />;
     case 'sale': return <SaleDetail ctx={ctx} id={view.param || ''} />;
+    case 'returns': return <SalesReturns ctx={ctx} />;
+    case 'return': return <ReturnDetail ctx={ctx} id={view.param || ''} />;
+    case 'return-new': return <ReturnForm ctx={ctx} saleId={view.param || ''} />;
+    case 'return-edit': return <ReturnForm ctx={ctx} returnId={view.param || ''} />;
     case 'expenses': return <Expenses ctx={ctx} initialAdd={!!view.data?.add} />;
     case 'customers': return <Parties ctx={ctx} type="customer" />;
     case 'customer': return <PartyDetail ctx={ctx} type="customer" id={view.param || ''} />;
@@ -1372,7 +1406,9 @@ function Dashboard({
   const todaySales = state.sales.filter((x) => x.status === 'active' && x.date === today);
   const todayPurchases = state.purchases.filter((x) => x.status === 'active' && x.date === today);
   const todayExpenses = state.expenses.filter((e) => e.date === today);
-  const salesToday = round2(todaySales.reduce((a, x) => a + x.total, 0));
+  const returnsToday = round2(activeSalesReturns(state)
+    .filter((r) => r.date === today).reduce((a, r) => a + r.total, 0));
+  const salesToday = round2(todaySales.reduce((a, x) => a + x.total, 0) - returnsToday);
   const purchasesToday = round2(todayPurchases.reduce((a, x) => a + x.total, 0));
   const expensesToday = round2(todayExpenses.reduce((a, e) => a + e.amount, 0));
   const plToday = useMemo(() => profitLoss(state, today, today), [state, today]);
@@ -1392,7 +1428,10 @@ function Dashboard({
     const date = daysAgoStr(6 - i);
     const total = state.sales
       .filter((x) => x.status === 'active' && x.date === date)
-      .reduce((a, x) => a + x.total, 0);
+      .reduce((a, x) => a + x.total, 0)
+      - activeSalesReturns(state)
+        .filter((r) => r.date === date)
+        .reduce((a, r) => a + r.total, 0);
     const label = new Date(date + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short' });
     return { date, total: round2(total), label, isToday: i === 6 };
   });
@@ -1700,7 +1739,7 @@ function Dashboard({
         <div className="stat">
           <div className="label">Today's Sales</div>
           <div className="value"><CountUp value={salesToday} money /></div>
-          <div className="note">{todaySales.length} order{todaySales.length === 1 ? '' : 's'} today</div>
+          <div className="note">{todaySales.length} order{todaySales.length === 1 ? '' : 's'} today{returnsToday > 0 ? ` · returns -${fmtMoney(returnsToday)}` : ''}</div>
         </div>
         {isOwner ? (
           <>
@@ -1858,6 +1897,7 @@ function More({ ctx, installAvailable, onInstall }: { ctx: Ctx; installAvailable
   const { go, isOwner } = ctx;
   const items: { name: string; label: string; icon: string; sub: string; ownerOnly?: boolean }[] = [
     { name: 'sales', label: 'Orders', icon: '₹', sub: 'All orders' },
+    { name: 'returns', label: 'Sales Returns', icon: '↩', sub: 'Items brought back' },
     { name: 'estimates', label: 'Estimates', icon: '✧', sub: 'Quotations, convert to order' },
     { name: 'purchase-new', label: 'New Purchase', icon: '⇥', sub: 'Add stock purchase' },
     { name: 'expenses', label: 'Expenses', icon: '✎', sub: 'Rent, salary, transport…' },
@@ -2626,7 +2666,16 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
     .reverse();
   const totalPurchasedQty = purchaseHistory.filter((r) => r.purchase.status === 'active').reduce((a, r) => a + r.item.qty, 0);
   const totalPurchasedValue = purchaseHistory.filter((r) => r.purchase.status === 'active').reduce((a, r) => a + r.item.amount, 0);
-  const totalSoldQty = salesHistory.filter((r) => r.sale.status === 'active').reduce((a, r) => a + r.item.qty, 0);
+  const returnHistory = activeSalesReturns(state)
+    .filter((r) => r.items.some((i) => i.productId === product.id))
+    .sort((a, b) => b.date.localeCompare(a.date))
+    .flatMap((r) => r.items.filter((i) => i.productId === product.id)
+      .map((i) => ({ salesReturn: r, item: i })));
+  const totalReturnedQty = round2(returnHistory.reduce((a, r) => a + r.item.qty, 0));
+  const totalSoldQty = round2(
+    salesHistory.filter((r) => r.sale.status === 'active').reduce((a, r) => a + r.item.qty, 0)
+    - totalReturnedQty,
+  );
   const lastRate = lastPurchaseRate(state, product.id);
 
   const doAdjust = async (sign: 1 | -1) => {
@@ -2744,7 +2793,7 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
             <span className="k">Total purchased</span>
             <span>{totalPurchasedQty} {product.unit} · {fmtMoney(round2(totalPurchasedValue))}</span>
             <span className="k">Total sold</span>
-            <span>{totalSoldQty} {product.unit}</span>
+            <span>{totalSoldQty} {product.unit}{totalReturnedQty > 0 ? ` (after ${totalReturnedQty} ${product.unit} returned)` : ''}</span>
             <span className="k">Opening stock</span>
             <span>{product.openingStock} {product.unit} at {fmtMoney(product.openingCost)}</span>
             <span className="k">Low stock alert</span>
@@ -2804,8 +2853,8 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
 
       <div className="card">
         <h2>Order History</h2>
-        {salesHistory.length === 0 && <p className="muted">No sales recorded for this product yet.</p>}
-        {salesHistory.length > 0 && (
+        {salesHistory.length === 0 && returnHistory.length === 0 && <p className="muted">No sales recorded for this product yet.</p>}
+        {(salesHistory.length > 0 || returnHistory.length > 0) && (
           <div className="table-wrap">
             <table>
               <thead>
@@ -2820,6 +2869,16 @@ function ProductDetail({ ctx, id }: { ctx: Ctx; id: string }) {
                     <td className="num">{r.item.qty} {product.unit}</td>
                     <td className="num">{fmtMoney(r.item.rate)}</td>
                     <td className="num">{fmtMoney(r.item.amount)}</td>
+                  </tr>
+                ))}
+                {returnHistory.slice(0, 100).map((r, i) => (
+                  <tr key={`ret-${i}`} className="clickable" onClick={() => go('return', r.salesReturn.id)}>
+                    <td>{fmtDate(r.salesReturn.date)}<span className="badge amber" style={{ marginLeft: 6 }}>RETURN</span></td>
+                    <td>{r.salesReturn.returnNo}</td>
+                    <td>{r.salesReturn.customerName}</td>
+                    <td className="num">-{r.item.qty} {product.unit}</td>
+                    <td className="num">{fmtMoney(r.item.rate)}</td>
+                    <td className="num">-{fmtMoney(r.item.netAmount)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -3508,7 +3567,7 @@ function BillPayments({ ctx, billId }: { ctx: Ctx; billId: string }) {
           <span>{fmtDate(p.date)} · {p.mode}{p.note ? ` · ${p.note}` : ''}</span>
           <span className="row-actions">
             <span className="strong">{fmtMoney(p.amount)}</span>
-            {isOwner && (
+            {isOwner && p.mode !== 'Sales Return' && p.mode !== 'Customer Advance' && (
               <>
                 <button className="btn secondary small" onClick={() => setEditing(p)}>Edit</button>
                 <button className="btn danger small" onClick={() => doDelete(p)} disabled={save.busy}>Delete</button>
@@ -3878,6 +3937,12 @@ function PurchaseDetail({ ctx, id }: { ctx: Ctx; id: string }) {
 function orderNode(state: State, sale: Sale, size: ReceiptSize = 'a4'): ReactNode {
   const cfg = state.settings;
   const due = billDue(state, sale);
+  const saleReturns = activeReturnsForSale(state, sale.id);
+  const returnedTotal = round2(saleReturns.reduce((a, r) => a + r.total, 0));
+  const actualPaid = round2(sale.paid + state.payments
+    .filter((p) => p.billId === sale.id
+      && p.mode !== 'Sales Return' && p.mode !== 'Customer Advance')
+    .reduce((a, p) => a + p.amount, 0));
   const thermal = size !== 'a4';
   return (
     <div className={`order-doc receipt-${size}`}>
@@ -3914,7 +3979,13 @@ function orderNode(state: State, sale: Sale, size: ReceiptSize = 'a4'): ReactNod
         <div className="t-row"><span>Subtotal</span><span>{fmtMoney(sale.subtotal)}</span></div>
         {sale.discount > 0 && <div className="t-row"><span>Discount</span><span>-{fmtMoney(sale.discount)}</span></div>}
         <div className="t-row" style={{ fontWeight: 800, fontSize: 16 }}><span>Total</span><span>{fmtMoney(sale.total)}</span></div>
-        <div className="t-row"><span>Paid ({sale.paymentMode})</span><span>{fmtMoney(round2(sale.total - due))}</span></div>
+        {returnedTotal > 0 && (
+          <>
+            <div className="t-row"><span>Less: Sales return ({saleReturns.map((r) => r.returnNo).join(', ')})</span><span>-{fmtMoney(returnedTotal)}</span></div>
+            <div className="t-row" style={{ fontWeight: 800, fontSize: 16 }}><span>Net Total</span><span>{fmtMoney(round2(sale.total - returnedTotal))}</span></div>
+          </>
+        )}
+        <div className="t-row"><span>Paid ({sale.paymentMode})</span><span>{fmtMoney(actualPaid)}</span></div>
         {due > 0 && <div className="t-row"><span><strong>Due</strong></span><span><strong>{fmtMoney(due)}</strong></span></div>}
       </div>
       <div className="doc-foot">Thank you for your business!</div>
@@ -4296,18 +4367,30 @@ function Sales({ ctx }: { ctx: Ctx }) {
         <div className="card" style={{ padding: '4px 16px' }}>
           {sales.slice(0, showCount).map((s) => {
             const due = billDue(state, s);
+            const retStatus = orderReturnStatus(state, s);
+            const net = netOrderTotal(state, s);
             return (
-              <button key={s.id} className="list-row" onClick={() => go('sale', s.id)}>
-                <span>
-                  <span className="strong">{s.billNo}</span> · {s.customerName}{' '}
-                  <DueBadge total={s.total} due={due} status={s.status} />
-                  <br />
-                  <span className="muted small">
-                    {fmtDate(s.date)} · {s.items.length} item{s.items.length === 1 ? '' : 's'} · {s.paymentMode}{s.editedAt ? ' · Edited' : ''}
+              <div key={s.id} className="list-row order-row">
+                <button className="order-row-main" onClick={() => go('sale', s.id)}>
+                  <span>
+                    <span className="strong">{s.billNo}</span> · {s.customerName}{' '}
+                    <DueBadge total={s.total} due={due} status={s.status} />
+                    {retStatus === 'partial' && <span className="badge amber">Partially Returned</span>}
+                    {retStatus === 'full' && <span className="badge amber">Fully Returned</span>}
+                    <br />
+                    <span className="muted small">
+                      {fmtDate(s.date)} · {s.items.length} item{s.items.length === 1 ? '' : 's'} · {s.paymentMode}{s.editedAt ? ' · Edited' : ''}
+                      {retStatus !== 'none' ? ` · net ${fmtMoney(net)}` : ''}
+                    </span>
                   </span>
-                </span>
-                <span className="strong">{fmtMoney(s.total)}</span>
-              </button>
+                  <span className="strong">{fmtMoney(s.total)}</span>
+                </button>
+                {s.status === 'active' && retStatus !== 'full' && (
+                  <button className="btn secondary small" onClick={() => go('return-new', s.id)}>
+                    Return Items
+                  </button>
+                )}
+              </div>
             );
           })}
         </div>
@@ -4794,8 +4877,22 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
   }
   const due = billDue(state, sale);
   const customer = sale.customerId ? state.customers.find((c) => c.id === sale.customerId) : undefined;
+  const saleReturns = activeReturnsForSale(state, sale.id)
+    .sort((a, b) => b.date.localeCompare(a.date) || b.returnNo.localeCompare(a.returnNo));
+  const returnedTotal = round2(saleReturns.reduce((a, r) => a + r.total, 0));
+  const retStatus = orderReturnStatus(state, sale);
+  const returnLines = returnableLines(state, sale);
+  const actualPaid = round2(sale.paid + state.payments
+    .filter((p) => p.billId === sale.id
+      && p.mode !== 'Sales Return' && p.mode !== 'Customer Advance')
+    .reduce((a, p) => a + p.amount, 0));
   const profit = isOwner
-    ? round2(sale.total - sale.items.reduce((a, i) => a + i.qty * i.avgCost, 0))
+    ? round2(
+      (sale.total - returnedTotal)
+      - (sale.items.reduce((a, i) => a + i.qty * i.avgCost, 0)
+        - saleReturns.reduce((a, r) => a
+          + r.items.reduce((x, i) => x + i.qty * i.avgCost, 0), 0)),
+    )
     : null;
 
   const doDelete = async () => {
@@ -4876,7 +4973,7 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
       <button className="back-link" onClick={() => go('sales')}>← Orders</button>
       <div className="page-head">
         <div>
-          <h1>Order {sale.billNo} {sale.status === 'void' && <span className="badge red">VOID</span>}{sale.status === 'deleted' && <span className="badge red">DELETED</span>}{sale.editedAt && <span className="badge amber">Edited</span>}</h1>
+          <h1>Order {sale.billNo} {sale.status === 'void' && <span className="badge red">VOID</span>}{sale.status === 'deleted' && <span className="badge red">DELETED</span>}{sale.editedAt && <span className="badge amber">Edited</span>}{retStatus === 'partial' && <span className="badge amber">Partially Returned</span>}{retStatus === 'full' && <span className="badge amber">Fully Returned</span>}</h1>
           <div className="sub">
             {fmtDate(sale.date)} · {sale.customerName}
             {sale.customerPhone ? ` · ${sale.customerPhone}` : ''} · {sale.paymentMode} · by {sale.createdBy}
@@ -4899,21 +4996,29 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
             <button className="btn secondary" onClick={() => printDoc(orderNode(state, sale, receiptSize))}>Print</button>
           </span>
           {due > 0 && customer && sale.status === 'active' && <button className="btn" onClick={() => setShowPay(true)}>Receive Payment</button>}
+          {sale.status === 'active' && retStatus !== 'full' && (
+            <button className="btn" onClick={() => go('return-new', sale.id)}>Return Items</button>
+          )}
           <button className="btn secondary" onClick={repeat}>↻ Repeat Order</button>
-          {isOwner && sale.status === 'active' && <button className="btn secondary" onClick={doEdit}>Edit Order</button>}
-          {isOwner && sale.status === 'active' && <button className="btn danger" onClick={doDelete}>Delete Order</button>}
+          {isOwner && sale.status === 'active' && saleReturns.length === 0 && <button className="btn secondary" onClick={doEdit}>Edit Order</button>}
+          {isOwner && sale.status === 'active' && saleReturns.length === 0 && <button className="btn danger" onClick={doDelete}>Delete Order</button>}
         </div>
       </div>
       {error && <div className="error-box">{error}</div>}
       {due > 0 && !customer && sale.status === 'active' && (
         <div className="info-box">This bill has {fmtMoney(due)} due.</div>
       )}
+      {saleReturns.length > 0 && isOwner && (
+        <div className="info-box">
+          This order has a sales return, so Edit/Delete Order are locked. Delete the return first if the order itself was wrong.
+        </div>
+      )}
       <div className="card">
         <div className="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Product</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Amount</th>
+                <th>Product</th><th className="num">Qty</th><th className="num">Returned</th><th className="num">Rate</th><th className="num">Amount</th>
                 {isOwner && <th className="num hide-mobile">Avg cost</th>}
                 {isOwner && <th className="num">Profit</th>}
               </tr>
@@ -4923,6 +5028,7 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
                 <tr key={i} className="clickable" onClick={() => go('product', it.productId)}>
                   <td>{it.productName}</td>
                   <td className="num">{it.qty}</td>
+                  <td className="num">{returnLines[i]?.returnedQty || 0}</td>
                   <td className="num">{fmtMoney(it.rate)}</td>
                   <td className="num">{fmtMoney(it.amount)}</td>
                   {isOwner && <td className="num hide-mobile">{fmtMoney(it.avgCost)}</td>}
@@ -4940,7 +5046,13 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
           <div className="t-row"><span>Subtotal</span><span>{fmtMoney(sale.subtotal)}</span></div>
           {sale.discount > 0 && <div className="t-row"><span>Discount</span><span>-{fmtMoney(sale.discount)}</span></div>}
           <div className="t-row grand"><span>Total</span><span>{fmtMoney(sale.total)}</span></div>
-          <div className="t-row"><span>Paid</span><span>{fmtMoney(round2(sale.total - due))}</span></div>
+          {returnedTotal > 0 && (
+            <>
+              <div className="t-row"><span>Less: Sales returns</span><span>-{fmtMoney(returnedTotal)}</span></div>
+              <div className="t-row grand"><span>Net Total</span><span>{fmtMoney(round2(sale.total - returnedTotal))}</span></div>
+            </>
+          )}
+          <div className="t-row"><span>Paid</span><span>{fmtMoney(actualPaid)}</span></div>
           <div className="t-row"><span>Due</span><span className={due > 0 ? 'neg strong' : 'strong'}>{fmtMoney(due)}</span></div>
           {profit !== null && sale.status === 'active' && (
             <div className="t-row">
@@ -4950,10 +5062,501 @@ function SaleDetail({ ctx, id }: { ctx: Ctx; id: string }) {
           )}
         </div>
       </div>
+      {saleReturns.length > 0 && (
+        <div className="card">
+          <h2>Sales Returns against this order</h2>
+          {saleReturns.map((r) => (
+            <button key={r.id} className="list-row" onClick={() => go('return', r.id)}>
+              <span>
+                <span className="strong">{r.returnNo}</span> · {fmtDate(r.date)}
+                <br />
+                <span className="muted small">
+                  {r.items.map((i) => `${i.productName} x ${i.qty}`).join(', ')}
+                  {' · '}{r.settlement === 'refund'
+                    ? `Refund given (${r.refundMode})`
+                    : `Adjusted ${fmtMoney(r.adjustedAmount)}${r.advanceAmount > 0 ? ` · advance ${fmtMoney(r.advanceAmount)}` : ''}`}
+                </span>
+              </span>
+              <span className="strong">-{fmtMoney(r.total)}</span>
+            </button>
+          ))}
+        </div>
+      )}
       <BillPayments ctx={ctx} billId={sale.id} />
       {showPay && customer && (
         <PaymentModal ctx={ctx} partyType="customer" party={customer} bill={{ id: sale.id, billNo: sale.billNo, due }} onClose={() => setShowPay(false)} />
       )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- Sales Returns
+
+function returnNode(state: State, ret: SalesReturn, size: ReceiptSize = 'a4'): ReactNode {
+  const cfg = state.settings;
+  const thermal = size !== 'a4';
+  return (
+    <div className={`order-doc receipt-${size}`}>
+      <div className="doc-head">
+        <h1>{cfg.shopName}</h1>
+      </div>
+      <div className="doc-title">ESTIMATE</div>
+      {ret.status !== 'active' && <div className="print-status">DELETED</div>}
+      <div className="doc-meta">
+        <span><strong>Sales Return:</strong> {ret.returnNo}</span>
+        <span><strong>Date:</strong> {fmtDate(ret.date)}</span>
+      </div>
+      <div style={{ marginBottom: 12 }}>
+        <strong>Against Order:</strong> {ret.billNo}<br />
+        <strong>Customer:</strong> {ret.customerName}
+        {ret.customerPhone ? ` · ${ret.customerPhone}` : ''}
+      </div>
+      <table>
+        <thead>
+          <tr>{!thermal && <th>#</th>}<th>Item</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Amount</th></tr>
+        </thead>
+        <tbody>
+          {ret.items.map((it, i) => (
+            <tr key={i}>
+              {!thermal && <td>{i + 1}</td>}
+              <td>{it.productName}</td>
+              <td className="num">{it.qty}</td>
+              <td className="num">{fmtMoney(it.rate)}</td>
+              <td className="num">{fmtMoney(it.amount)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="doc-totals">
+        <div className="t-row"><span>Subtotal</span><span>{fmtMoney(ret.subtotal)}</span></div>
+        {ret.discountShare > 0 && (
+          <div className="t-row"><span>Discount share</span><span>-{fmtMoney(ret.discountShare)}</span></div>
+        )}
+        <div className="t-row" style={{ fontWeight: 800, fontSize: 16 }}>
+          <span>Return Total</span><span>{fmtMoney(ret.total)}</span>
+        </div>
+        {ret.adjustedAmount > 0 && (
+          <div className="t-row"><span>Adjusted against due</span><span>{fmtMoney(ret.adjustedAmount)}</span></div>
+        )}
+        {ret.refundAmount > 0 && (
+          <div className="t-row"><span>Refund given ({ret.refundMode})</span><span>{fmtMoney(ret.refundAmount)}</span></div>
+        )}
+        {ret.advanceAmount > 0 && (
+          <div className="t-row"><span>Kept as advance</span><span>{fmtMoney(ret.advanceAmount)}</span></div>
+        )}
+        {ret.reason && <div className="t-row"><span>Reason</span><span>{ret.reason}</span></div>}
+      </div>
+      <div className="doc-foot">Thank you for your business!</div>
+    </div>
+  );
+}
+
+function SalesReturns({ ctx }: { ctx: Ctx }) {
+  const { state, go } = ctx;
+  const [search, setSearch] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const dateError = from && to && from > to ? 'From date is after To date — fix the dates.' : '';
+  const returns = [...activeSalesReturns(state)]
+    .sort((a, b) => b.date.localeCompare(a.date) || b.returnNo.localeCompare(a.returnNo))
+    .filter((r) => !from || r.date >= from)
+    .filter((r) => !to || r.date <= to)
+    .filter((r) => {
+      const q = search.trim().toLowerCase();
+      return !q || r.customerName.toLowerCase().includes(q)
+        || r.returnNo.toLowerCase().includes(q)
+        || r.billNo.toLowerCase().includes(q)
+        || r.customerPhone.includes(q);
+    });
+  return (
+    <div>
+      <div className="page-head">
+        <div>
+          <h1>Sales Returns</h1>
+          <div className="sub">Items customers brought back — open the order and tap Return Items</div>
+        </div>
+        <button className="btn secondary" onClick={() => go('sales')}>Go to Orders</button>
+      </div>
+      <div className="toolbar">
+        <input className="input grow" placeholder="Search customer, return no, order no or phone…" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <input className="input" type="date" value={from} onChange={(e) => setFrom(e.target.value)} aria-label="From date" />
+        <input className="input" type="date" value={to} onChange={(e) => setTo(e.target.value)} aria-label="To date" />
+      </div>
+      {dateError && <div className="error-box">{dateError}</div>}
+      {returns.length === 0 && !dateError && (
+        <EmptyState icon="↩" title="No sales returns yet"
+          sub="When a customer returns items, open their order and tap Return Items. Stock, dues and profit update automatically."
+          actionLabel="Go to Orders" onAction={() => go('sales')} />
+      )}
+      {returns.length > 0 && (
+        <div className="card" style={{ padding: '4px 16px' }}>
+          {returns.slice(0, 200).map((r) => (
+            <button key={r.id} className="list-row" onClick={() => go('return', r.id)}>
+              <span>
+                <span className="strong">{r.returnNo}</span> · {r.customerName}
+                <span className="badge amber" style={{ marginLeft: 8 }}>
+                  {r.settlement === 'refund' ? `Refund ${r.refundMode}` : 'Adjusted against due'}
+                </span>
+                <br />
+                <span className="muted small">
+                  {fmtDate(r.date)} · against Order {r.billNo} · {r.items.length} item{r.items.length === 1 ? '' : 's'}
+                  {r.advanceAmount > 0 ? ` · ${fmtMoney(r.advanceAmount)} advance` : ''}
+                </span>
+              </span>
+              <span className="strong">{fmtMoney(r.total)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReturnForm({ ctx, saleId, returnId }: { ctx: Ctx; saleId?: string; returnId?: string }) {
+  const { state, user, isOwner, go, setState, toast, backend, refresh } = ctx;
+  const existing = returnId
+    ? (state.salesReturns || []).find((r) => r.id === returnId && r.status === 'active')
+    : undefined;
+  const sale = state.sales.find((s) => s.id === (existing ? existing.saleId : saleId));
+  const [date, setDate] = useState(existing?.date || todayStr());
+  const [qtys, setQtys] = useState<Record<string, string>>(() => {
+    const init: Record<string, string> = {};
+    if (existing) {
+      for (const it of existing.items) init[`${it.productId}|${it.rate}`] = String(it.qty);
+    }
+    return init;
+  });
+  const [settlement, setSettlement] = useState<string>(
+    existing ? (existing.settlement === 'refund' ? 'Refund now' : 'Adjust against due') : '',
+  );
+  const [refundMode, setRefundMode] = useState(existing?.refundMode || 'Cash');
+  const [reason, setReason] = useState(existing?.reason || '');
+  const [error, setError] = useState('');
+  const save = useSave();
+  const requestId = useRef(newRequestId());
+
+  if (returnId && !existing) {
+    return <div className="empty"><p>Sales return not found.</p><button className="btn" onClick={() => go('returns')}>Back to Sales Returns</button></div>;
+  }
+  if (existing && !isOwner) {
+    return <div className="empty"><p>Only the shop owner can edit a sales return.</p><button className="btn" onClick={() => go('return', existing.id)}>Back to Return</button></div>;
+  }
+  if (!sale || sale.status !== 'active') {
+    return <div className="empty"><p>Items can be returned only against an active order.</p><button className="btn" onClick={() => go('sales')}>Back to Orders</button></div>;
+  }
+
+  const lines = returnableLines(state, sale, existing?.id);
+  const customerDue = sale.customerId ? partyDue(state, 'customer', sale.customerId) : 0;
+  // On edit, this return's own adjustment is inside the due figure;
+  // add it back so the preview shows the true position.
+  const dueBeforeThisReturn = round2(customerDue + (existing?.adjustedAmount || 0));
+  const chosen = lines
+    .map((l) => ({ line: l, qty: num(qtys[`${l.item.productId}|${l.item.rate}`] || '') }))
+    .filter((x) => x.qty > 0);
+  const gross = round2(chosen.reduce((a, x) => a + x.qty * x.line.item.rate, 0));
+  const factor = sale.subtotal > 0 ? sale.total / sale.subtotal : 1;
+  const prevReturns = activeReturnsForSale(state, sale.id).filter((r) => r.id !== existing?.id);
+  const prevGross = round2(prevReturns.reduce((a, r) => a + r.subtotal, 0));
+  const prevNet = round2(prevReturns.reduce((a, r) => a + r.total, 0));
+  const total = gross > 0 ? round2(round2((prevGross + gross) * factor) - prevNet) : 0;
+  const discountShare = round2(gross - total);
+  const effectiveSettlement = settlement
+    || (dueBeforeThisReturn > 0 ? 'Adjust against due' : 'Refund now');
+  const adjusted = effectiveSettlement === 'Adjust against due'
+    ? round2(Math.min(total, dueBeforeThisReturn)) : 0;
+  const advance = effectiveSettlement === 'Adjust against due'
+    ? round2(total - adjusted) : 0;
+  const refund = effectiveSettlement === 'Refund now' ? total : 0;
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (chosen.length === 0) return setError('Enter return qty for at least one item');
+    for (const x of chosen) {
+      if (x.qty > x.line.remainingQty + 0.001) {
+        return setError(`Only ${x.line.remainingQty} of ${x.line.item.productName} can still be returned on this order.`);
+      }
+    }
+    setError('');
+    const input = {
+      date,
+      items: chosen.map((x) => ({
+        productId: x.line.item.productId, rate: x.line.item.rate, qty: x.qty,
+      })),
+      settlement: (effectiveSettlement === 'Refund now' ? 'refund' : 'adjust') as ReturnSettlement,
+      refundMode,
+      reason: reason.trim(),
+    };
+    try {
+      let savedId = existing?.id || '';
+      let savedNo = existing?.returnNo || '';
+      await save.run(async () => {
+        if (backend) {
+          if (existing) {
+            await backend.updateSalesReturn(existing.id, input);
+          } else {
+            const created = await backend.createSalesReturn(
+              { saleId: sale.id, ...input }, requestId.current,
+            );
+            savedId = created.id;
+            savedNo = created.returnNo;
+          }
+          await refresh();
+        } else if (existing) {
+          setState(updateSalesReturn(state, existing.id, input));
+        } else {
+          const result = addSalesReturn(state, {
+            saleId: sale.id, ...input, createdBy: user.name,
+          });
+          setState(result.state);
+          savedId = result.salesReturn.id;
+          savedNo = result.salesReturn.returnNo;
+        }
+      });
+      toast(existing
+        ? `Sales return ${savedNo} updated — stock and numbers corrected`
+        : `Sales return ${savedNo} saved — stock added back`);
+      go('return', savedId);
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(err.message);
+    }
+  };
+
+  return (
+    <div>
+      <button className="back-link" onClick={() => go(existing ? 'return' : 'sale', existing ? existing.id : sale.id)}>
+        ← {existing ? `Sales Return ${existing.returnNo}` : `Order ${sale.billNo}`}
+      </button>
+      <div className="page-head">
+        <div>
+          <h1>{existing ? `Edit Sales Return ${existing.returnNo}` : 'Return Items'}</h1>
+          <div className="sub">
+            Against Order {sale.billNo} · {sale.customerName}
+            {sale.customerPhone ? ` · ${sale.customerPhone}` : ''} · order total {fmtMoney(sale.total)}
+            {dueBeforeThisReturn > 0 ? ` · customer due ${fmtMoney(dueBeforeThisReturn)}` : ' · no due pending'}
+          </div>
+        </div>
+      </div>
+      {error && <div className="error-box">{error}</div>}
+      <form onSubmit={submit} data-enter-scope>
+        <div className="card">
+          <h2>Items being returned</h2>
+          <p className="muted small" style={{ marginTop: 0 }}>
+            Rate is locked to the billed rate. Enter how many are coming back — stock is added back automatically.
+          </p>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Product</th><th className="num">Sold</th>
+                  <th className="num hide-mobile">Already returned</th><th className="num">Rate</th>
+                  <th className="num">Return qty</th><th className="num">Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {lines.map((l) => {
+                  const key = `${l.item.productId}|${l.item.rate}`;
+                  const qty = num(qtys[key] || '');
+                  return (
+                    <tr key={key}>
+                      <td>{l.item.productName}</td>
+                      <td className="num">{l.soldQty}</td>
+                      <td className="num hide-mobile">{l.returnedQty}</td>
+                      <td className="num">{fmtMoney(l.item.rate)}</td>
+                      <td className="num">
+                        <input
+                          className="input return-qty-input" type="text" inputMode="decimal"
+                          aria-label={`Return qty for ${l.item.productName}`}
+                          placeholder="0" value={qtys[key] || ''}
+                          disabled={l.remainingQty <= 0}
+                          onChange={(e) => setQtys((q) => ({ ...q, [key]: e.target.value }))}
+                        />
+                        <div className="muted small">max {l.remainingQty}</div>
+                      </td>
+                      <td className="num">{qty > 0 ? fmtMoney(round2(qty * l.item.rate)) : '-'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="card">
+          <h2>Settlement</h2>
+          <div className="form-grid">
+            <DateField label="Return date" value={date} onChange={setDate} />
+            <Field label="Reason" hint="optional">
+              <input className="input" value={reason} onChange={(e) => setReason(e.target.value)}
+                placeholder="e.g. damaged, wrong item, customer changed mind" />
+            </Field>
+            <Field label="How is the return settled?" span2>
+              <Segmented
+                options={['Adjust against due', 'Refund now']}
+                value={effectiveSettlement}
+                onChange={setSettlement}
+                ariaLabel="Return settlement"
+              />
+            </Field>
+            {effectiveSettlement === 'Refund now' && (
+              <Field label="Refund given by" span2>
+                <Segmented
+                  options={['Cash', 'UPI', 'Card', 'Bank Transfer']}
+                  value={refundMode}
+                  onChange={setRefundMode}
+                  ariaLabel="Refund mode"
+                />
+              </Field>
+            )}
+          </div>
+          <div className="totals" style={{ marginTop: 12 }}>
+            <div className="t-row"><span>Return subtotal</span><span>{fmtMoney(gross)}</span></div>
+            {discountShare > 0 && (
+              <div className="t-row"><span>Less: discount share</span><span>-{fmtMoney(discountShare)}</span></div>
+            )}
+            <div className="t-row grand"><span>Return total</span><span>{fmtMoney(total)}</span></div>
+            {adjusted > 0 && (
+              <div className="t-row"><span>Adjusted against due</span><span>{fmtMoney(adjusted)}</span></div>
+            )}
+            {advance > 0 && (
+              <div className="t-row"><span>Kept as customer advance</span><span>{fmtMoney(advance)}</span></div>
+            )}
+            {refund > 0 && (
+              <div className="t-row"><span>Refund to give ({refundMode})</span><span className="strong">{fmtMoney(refund)}</span></div>
+            )}
+            {effectiveSettlement === 'Refund now' && dueBeforeThisReturn > 0 && (
+              <div className="info-box">
+                Customer still owes {fmtMoney(dueBeforeThisReturn)} — refunding now leaves that due as it is.
+              </div>
+            )}
+          </div>
+          <div className="btn-row" style={{ marginTop: 14 }}>
+            <SaveButton phase={save.phase} label={existing ? 'Save Return Changes' : 'Save Sales Return'} />
+            <button className="btn secondary" type="button" disabled={save.busy}
+              onClick={() => go(existing ? 'return' : 'sale', existing ? existing.id : sale.id)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function ReturnDetail({ ctx, id }: { ctx: Ctx; id: string }) {
+  const { state, isOwner, go, setState, toast, printDoc, confirm, backend, refresh } = ctx;
+  const [error, setError] = useState('');
+  const [receiptSize, setReceiptSize] = useState<ReceiptSize>(state.settings.receiptSize || 'a4');
+  const ret = (state.salesReturns || []).find((r) => r.id === id);
+  if (!ret) {
+    return <div className="empty"><p>Sales return not found.</p><button className="btn" onClick={() => go('returns')}>Back to Sales Returns</button></div>;
+  }
+  const shareText = returnShareText(state, ret);
+  const waLink = whatsappLink(ret.customerPhone, shareText);
+  const doDelete = async () => {
+    const ok = await confirm({
+      title: `Delete sales return ${ret.returnNo}?`,
+      message: 'Stock added back by this return will be removed again, and dues, advance, refund and profit will reverse. The return number will not be reused.',
+      confirmLabel: 'Delete Return',
+      danger: true,
+    });
+    if (!ok) return;
+    setError('');
+    try {
+      if (backend) {
+        await backend.deleteSalesReturn(ret.id);
+        await refresh();
+      } else {
+        setState(deleteSalesReturn(state, ret.id));
+      }
+      toast('Sales return deleted — everything reversed');
+      go('returns');
+    } catch (err) {
+      if (err instanceof Error) setError(err.message);
+    }
+  };
+  return (
+    <div>
+      <button className="back-link" onClick={() => go('returns')}>← Sales Returns</button>
+      <div className="page-head">
+        <div>
+          <h1>Sales Return {ret.returnNo}
+            {ret.status === 'deleted' && <span className="badge red" style={{ marginLeft: 8 }}>DELETED</span>}
+            {ret.editedAt && <span className="badge amber" style={{ marginLeft: 8 }}>Edited</span>}
+          </h1>
+          <div className="sub">
+            {fmtDate(ret.date)} · {ret.customerName}
+            {ret.customerPhone ? ` · ${ret.customerPhone}` : ''} · against{' '}
+            <button className="link-btn" onClick={() => go('sale', ret.saleId)}>Order {ret.billNo}</button>
+            {' '}· by {ret.createdBy}
+          </div>
+        </div>
+        <div className="btn-row">
+          {waLink && ret.status === 'active' && (
+            <a className="btn whatsapp-btn" href={waLink} target="_blank" rel="noreferrer">Share on WhatsApp</a>
+          )}
+          <button className="btn secondary" onClick={async () => {
+            if (await copyText(shareText)) toast('Return text copied — paste it anywhere');
+            else toast('Could not copy return text', 'error');
+          }}>Copy Return Text</button>
+          <span className="print-group">
+            <select className="input print-size" value={receiptSize} aria-label="Print size"
+              onChange={(e) => setReceiptSize(e.target.value as ReceiptSize)}>
+              <option value="a4">A4 Return</option>
+              <option value="80mm">80mm Receipt</option>
+              <option value="58mm">58mm Receipt</option>
+            </select>
+            <button className="btn secondary" onClick={() => printDoc(returnNode(state, ret, receiptSize))}>Print</button>
+          </span>
+          {isOwner && ret.status === 'active' && (
+            <button className="btn secondary" onClick={() => go('return-edit', ret.id)}>Edit Return</button>
+          )}
+          {isOwner && ret.status === 'active' && (
+            <button className="btn danger" onClick={doDelete}>Delete Return</button>
+          )}
+        </div>
+      </div>
+      {error && <div className="error-box">{error}</div>}
+      <div className="card">
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Product</th><th className="num">Qty returned</th>
+                <th className="num">Rate</th><th className="num">Amount</th>
+                {isOwner && <th className="num hide-mobile">Avg cost</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {ret.items.map((it, i) => (
+                <tr key={i} className="clickable" onClick={() => go('product', it.productId)}>
+                  <td>{it.productName}</td>
+                  <td className="num">{it.qty}</td>
+                  <td className="num">{fmtMoney(it.rate)}</td>
+                  <td className="num">{fmtMoney(it.amount)}</td>
+                  {isOwner && <td className="num hide-mobile">{fmtMoney(it.avgCost)}</td>}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="totals" style={{ marginTop: 12 }}>
+          <div className="t-row"><span>Subtotal</span><span>{fmtMoney(ret.subtotal)}</span></div>
+          {ret.discountShare > 0 && (
+            <div className="t-row"><span>Less: discount share</span><span>-{fmtMoney(ret.discountShare)}</span></div>
+          )}
+          <div className="t-row grand"><span>Return Total</span><span>{fmtMoney(ret.total)}</span></div>
+          {ret.adjustedAmount > 0 && (
+            <div className="t-row"><span>Adjusted against due</span><span>{fmtMoney(ret.adjustedAmount)}</span></div>
+          )}
+          {ret.refundAmount > 0 && (
+            <div className="t-row"><span>Refund given ({ret.refundMode})</span><span>{fmtMoney(ret.refundAmount)}</span></div>
+          )}
+          {ret.advanceAmount > 0 && (
+            <div className="t-row"><span>Kept as customer advance</span><span>{fmtMoney(ret.advanceAmount)}</span></div>
+          )}
+          {ret.reason && <div className="t-row"><span>Reason</span><span>{ret.reason}</span></div>}
+        </div>
+      </div>
     </div>
   );
 }
@@ -5233,7 +5836,10 @@ function Parties({ ctx, type }: { ctx: Ctx; type: 'supplier' | 'customer' }) {
               <span style={{ textAlign: 'right' }}>
                 <span className={`strong ${s.due > 0 ? 'neg' : 'pos'}`}>{fmtMoney(s.due)}</span>
                 <br />
-                <span className="muted small">{s.due > 0 ? 'due' : 'all clear'}</span>
+                <span className="muted small">
+                  {s.due > 0 ? 'due' : 'all clear'}
+                  {type === 'customer' && s.advance > 0 ? ` · advance ${fmtMoney(s.advance)}` : ''}
+                </span>
               </span>
             </button>
           ))}
@@ -5302,6 +5908,35 @@ function PartyDetail({ ctx, type, id }: { ctx: Ctx; type: 'supplier' | 'customer
   const payments = state.payments
     .filter((p) => p.partyType === type && p.partyId === party.id)
     .sort((a, b) => b.date.localeCompare(a.date));
+  const customerReturns = type === 'customer'
+    ? activeSalesReturns(state).filter((r) => r.customerId === party.id)
+      .sort((a, b) => b.date.localeCompare(a.date) || b.returnNo.localeCompare(a.returnNo))
+    : [];
+  const advance = type === 'customer' ? customerAdvance(state, party.id) : 0;
+  const doApplyAdvance = async () => {
+    if (!summary) return;
+    const amount = round2(Math.min(advance, summary.due));
+    const ok = await confirm({
+      title: `Use advance of ${fmtMoney(amount)}?`,
+      message: `${party.name} has ${fmtMoney(advance)} advance from sales returns and ${fmtMoney(summary.due)} due. Use ${fmtMoney(amount)} of the advance against the oldest dues?`,
+      confirmLabel: 'Use Advance',
+    });
+    if (!ok) return;
+    setError('');
+    try {
+      await save.run(async () => {
+        if (backend) {
+          await backend.applyCustomerAdvance(party.id, amount, todayStr(), newRequestId());
+          await refresh();
+        } else {
+          setState(applyCustomerAdvance(state, party.id, amount, todayStr()));
+        }
+      });
+      toast(`Advance used · ${party.name} due updated`);
+    } catch (err) {
+      if (err instanceof Error && err.message !== '__busy__') setError(err.message);
+    }
+  };
 
   return (
     <div>
@@ -5336,16 +5971,24 @@ function PartyDetail({ ctx, type, id }: { ctx: Ctx; type: 'supplier' | 'customer
               {type === 'supplier' ? 'Pay Supplier' : 'Receive Payment'}
             </button>
           )}
+          {type === 'customer' && advance > 0 && summary && summary.due > 0 && (
+            <button className="btn secondary" onClick={doApplyAdvance} disabled={save.busy}>
+              Use Advance {fmtMoney(round2(Math.min(advance, summary.due)))}
+            </button>
+          )}
           {isOwner && <button className="btn secondary" onClick={() => setShowEdit(true)}>Edit</button>}
           {isOwner && <button className="btn danger" onClick={doDeleteParty} disabled={save.busy}>Delete</button>}
         </div>
       </div>
       {error && <div className="error-box">{error}</div>}
 
-      <div className="stat-grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
+      <div className="stat-grid" style={{ gridTemplateColumns: `repeat(${type === 'customer' ? 4 : 3}, 1fr)` }}>
         <div className="stat">
-          <div className="label">{type === 'supplier' ? 'Total Purchased' : 'Total Sold'}</div>
+          <div className="label">{type === 'supplier' ? 'Total Purchased' : 'Total Sold (net of returns)'}</div>
           <div className="value">{fmtMoney(summary?.totalBilled || 0)}</div>
+          {type === 'customer' && (summary?.returnsTotal || 0) > 0 && (
+            <div className="note">Returns {fmtMoney(summary?.returnsTotal || 0)}</div>
+          )}
         </div>
         <div className="stat">
           <div className="label">{type === 'supplier' ? 'Total Paid' : 'Total Received'}</div>
@@ -5355,6 +5998,13 @@ function PartyDetail({ ctx, type, id }: { ctx: Ctx; type: 'supplier' | 'customer
           <div className="label">Balance Due</div>
           <div className={`value ${(summary?.due || 0) > 0 ? 'neg' : 'pos'}`}>{fmtMoney(summary?.due || 0)}</div>
         </div>
+        {type === 'customer' && (
+          <div className="stat">
+            <div className="label">Advance Balance</div>
+            <div className={`value ${advance > 0 ? 'pos' : ''}`}>{fmtMoney(advance)}</div>
+            <div className="note">From sales returns, to adjust or refund</div>
+          </div>
+        )}
       </div>
 
       <div className="card">
@@ -5378,6 +6028,26 @@ function PartyDetail({ ctx, type, id }: { ctx: Ctx; type: 'supplier' | 'customer
         })}
       </div>
 
+      {type === 'customer' && customerReturns.length > 0 && (
+        <div className="card">
+          <h2>Sales Returns</h2>
+          {customerReturns.slice(0, 100).map((r) => (
+            <button key={r.id} className="list-row" onClick={() => go('return', r.id)}>
+              <span>
+                <span className="strong">{r.returnNo}</span> · against Order {r.billNo}
+                <br />
+                <span className="muted small">
+                  {fmtDate(r.date)} · {r.settlement === 'refund'
+                    ? `Refund given (${r.refundMode})`
+                    : `Adjusted ${fmtMoney(r.adjustedAmount)}${r.advanceAmount > 0 ? ` · advance ${fmtMoney(r.advanceAmount)}` : ''}`}
+                </span>
+              </span>
+              <span className="strong">-{fmtMoney(r.total)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       <div className="card">
         <h2>Payments</h2>
         {payments.length === 0 && <p className="muted">No separate payments recorded yet (amounts paid at bill time are included above).</p>}
@@ -5386,7 +6056,7 @@ function PartyDetail({ ctx, type, id }: { ctx: Ctx; type: 'supplier' | 'customer
             <span>{fmtDate(p.date)} · {p.mode} · for bill {p.billNo}{p.note ? ` · ${p.note}` : ''}</span>
             <span className="row-actions">
               <span className="strong">{fmtMoney(p.amount)}</span>
-              {isOwner && (
+              {isOwner && p.mode !== 'Sales Return' && p.mode !== 'Customer Advance' && (
                 <>
                   <button className="btn secondary small" onClick={() => setEditingPayment(p)}>Edit</button>
                   <button className="btn danger small" onClick={() => doDeletePayment(p)} disabled={save.busy}>Delete</button>
@@ -5433,21 +6103,31 @@ function Reports({ ctx }: { ctx: Ctx }) {
     const date = daysAgoStr(6 - i);
     const total = state.sales
       .filter((x) => x.status === 'active' && x.date === date)
-      .reduce((a, x) => a + x.total, 0);
+      .reduce((a, x) => a + x.total, 0)
+      - activeSalesReturns(state)
+        .filter((r) => r.date === date)
+        .reduce((a, r) => a + r.total, 0);
     const label = new Date(date + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short' });
     return { date, total: round2(total), label, isToday: i === 6 };
   });
   const maxBar = Math.max(...last7.map((d) => d.total), 1);
   const selDay = last7.find((d) => d.date === chartSel) || last7[6];
 
-  const exportCsv = (kind: 'sales' | 'purchases' | 'expenses' | 'stock') => {
+  const exportCsv = (kind: 'sales' | 'returns' | 'purchases' | 'expenses' | 'stock') => {
     if (rangeError) return;
     if (kind === 'sales') {
-      const rows: (string | number)[][] = [['Order No', 'Date', 'Customer', 'Phone', 'Items', 'Subtotal', 'Discount', 'Total', 'Paid', 'Due', 'Mode', 'Status']];
+      const rows: (string | number)[][] = [['Order No', 'Date', 'Customer', 'Phone', 'Items', 'Subtotal', 'Discount', 'Total', 'Returns', 'Net Total', 'Paid', 'Due', 'Mode', 'Status']];
       for (const s of state.sales.filter((x) => x.status !== 'deleted' && x.date >= range.from && x.date <= range.to)) {
-        rows.push([s.billNo, s.date, s.customerName, s.customerPhone, s.items.map((i) => `${i.productName} x${i.qty}`).join('; '), s.subtotal, s.discount, s.total, round2(s.total - billDue(state, s)), billDue(state, s), s.paymentMode, s.status]);
+        const returned = round2(activeReturnsForSale(state, s.id).reduce((a, r) => a + r.total, 0));
+        rows.push([s.billNo, s.date, s.customerName, s.customerPhone, s.items.map((i) => `${i.productName} x${i.qty}`).join('; '), s.subtotal, s.discount, s.total, returned, round2(s.total - returned), round2(s.total - billDue(state, s)), billDue(state, s), s.paymentMode, s.status]);
       }
       download(`orders-${range.from}-to-${range.to}.csv`, toCsv(rows));
+    } else if (kind === 'returns') {
+      const rows: (string | number)[][] = [['Return No', 'Date', 'Against Order', 'Customer', 'Phone', 'Items', 'Subtotal', 'Discount Share', 'Return Total', 'Adjusted Against Due', 'Refund', 'Refund Mode', 'Advance', 'Reason']];
+      for (const r of activeSalesReturns(state).filter((x) => x.date >= range.from && x.date <= range.to)) {
+        rows.push([r.returnNo, r.date, r.billNo, r.customerName, r.customerPhone, r.items.map((i) => `${i.productName} x${i.qty} @${i.rate}`).join('; '), r.subtotal, r.discountShare, r.total, r.adjustedAmount, r.refundAmount, r.refundMode, r.advanceAmount, r.reason]);
+      }
+      download(`sales-returns-${range.from}-to-${range.to}.csv`, toCsv(rows));
     } else if (kind === 'purchases') {
       const rows: (string | number)[][] = [['Supplier', 'Date', 'Bill No', 'Items', 'Subtotal', 'Discount', 'Total', 'Paid', 'Due', 'Mode', 'Status']];
       for (const p of state.purchases.filter((x) => x.status !== 'deleted' && x.date >= range.from && x.date <= range.to)) {
@@ -5477,7 +6157,9 @@ function Reports({ ctx }: { ctx: Ctx }) {
       </div>
       <table>
         <tbody>
-          <tr><td>Total Sales ({pl.salesCount} orders)</td><td className="num">{fmtMoney(pl.salesTotal)}</td></tr>
+          <tr><td>Gross Sales ({pl.salesCount} orders)</td><td className="num">{fmtMoney(pl.grossSales)}</td></tr>
+          <tr><td>Less: Sales Returns ({pl.salesReturnsCount})</td><td className="num">-{fmtMoney(pl.salesReturns)}</td></tr>
+          <tr><td><strong>Net Sales</strong></td><td className="num"><strong>{fmtMoney(pl.salesTotal)}</strong></td></tr>
           <tr><td>Cost of goods sold (at avg purchase price)</td><td className="num">-{fmtMoney(pl.cogs)}</td></tr>
           <tr><td><strong>Gross Profit</strong></td><td className="num"><strong>{fmtMoney(pl.grossProfit)}</strong></td></tr>
           <tr><td>Total Expenses</td><td className="num">-{fmtMoney(pl.expensesTotal)}</td></tr>
@@ -5514,9 +6196,12 @@ function Reports({ ctx }: { ctx: Ctx }) {
 
       <div className="stat-grid">
         <div className="stat">
-          <div className="label">Total Sales</div>
+          <div className="label">Net Sales</div>
           <div className="value">{fmtMoney(pl.salesTotal)}</div>
-          <div className="note">{pl.salesCount} orders</div>
+          <div className="note">
+            Gross {fmtMoney(pl.grossSales)} ({pl.salesCount} orders)
+            {pl.salesReturns > 0 ? ` · less returns ${fmtMoney(pl.salesReturns)} (${pl.salesReturnsCount})` : ''}
+          </div>
         </div>
         <div className="stat">
           <div className="label">Gross Profit</div>
@@ -5613,8 +6298,14 @@ function Reports({ ctx }: { ctx: Ctx }) {
           </button>
         </div>
         <div className="closing-grid">
-          <div><span className="k">Sales ({closing.billsCount} orders)</span><span className="v">{fmtMoney(closing.salesTotal)}</span></div>
+          <div><span className="k">Net Sales ({closing.billsCount} orders)</span><span className="v">{fmtMoney(closing.salesTotal)}</span></div>
+          {closing.returnsTotal > 0 && (
+            <div><span className="k">Sales Returns ({closing.returnsCount})</span><span className="v">-{fmtMoney(closing.returnsTotal)}</span></div>
+          )}
           <div><span className="k">Collection</span><span className="v">{fmtMoney(closing.collectionTotal)}</span></div>
+          {closing.refundsTotal > 0 && (
+            <div><span className="k">Refunds Given</span><span className="v">-{fmtMoney(closing.refundsTotal)}</span></div>
+          )}
           <div><span className="k">Expenses</span><span className="v">-{fmtMoney(closing.expensesTotal)}</span></div>
           <div><span className="k">Purchases paid</span><span className="v">-{fmtMoney(closing.purchasesPaid)}</span></div>
           <div className="closing-net">
@@ -5628,6 +6319,13 @@ function Reports({ ctx }: { ctx: Ctx }) {
               {mode} <strong>{fmtMoney(closing.collectionByMode[mode] || 0)}</strong>
             </span>
           ))}
+          {['Cash', 'UPI', 'Card', 'Bank Transfer']
+            .filter((mode) => (closing.refundsByMode[mode] || 0) > 0)
+            .map((mode) => (
+              <span key={`refund-${mode}`} className="collection-chip">
+                Refund {mode} <strong>-{fmtMoney(closing.refundsByMode[mode])}</strong>
+              </span>
+            ))}
           {closing.duesCreated > 0 && (
             <span className="collection-chip">New dues today <strong>{fmtMoney(closing.duesCreated)}</strong></span>
           )}
@@ -5639,6 +6337,7 @@ function Reports({ ctx }: { ctx: Ctx }) {
         <p className="muted small">Orders, purchases and expenses download for the selected period. Stock downloads current stock.</p>
         <div className="btn-row">
           <button className="btn secondary" onClick={() => exportCsv('sales')}>Orders CSV</button>
+          <button className="btn secondary" onClick={() => exportCsv('returns')}>Sales Returns CSV</button>
           <button className="btn secondary" onClick={() => exportCsv('purchases')}>Purchases CSV</button>
           <button className="btn secondary" onClick={() => exportCsv('expenses')}>Expenses CSV</button>
           <button className="btn secondary" onClick={() => exportCsv('stock')}>Stock CSV</button>

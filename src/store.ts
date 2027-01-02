@@ -67,6 +67,7 @@ export interface Purchase {
 }
 
 export interface SaleItem {
+  id?: string;
   productId: string;
   productName: string;
   qty: number;
@@ -124,6 +125,43 @@ export interface Estimate {
   editedAt?: string | null;
 }
 
+export type ReturnSettlement = 'adjust' | 'refund';
+
+export interface SalesReturnItem {
+  saleItemId?: string | null;
+  productId: string;
+  productName: string;
+  qty: number;
+  rate: number; // original billed rate, locked
+  amount: number; // qty x rate, before discount share
+  netAmount: number; // after proportional order-discount share
+  avgCost: number; // original cost snapshot (owner only in backend)
+}
+
+export interface SalesReturn {
+  id: string;
+  returnNo: string; // RET-0001, never reused
+  saleId: string;
+  billNo: string;
+  customerId: string | null;
+  customerName: string;
+  customerPhone: string;
+  date: string;
+  items: SalesReturnItem[];
+  subtotal: number; // gross returned value at billed rates
+  discountShare: number; // proportional share of the order discount
+  total: number; // net credit value of the return
+  settlement: ReturnSettlement;
+  adjustedAmount: number; // credit applied against customer dues
+  refundAmount: number; // cash/UPI/... handed back now
+  refundMode: string;
+  advanceAmount: number; // excess kept as customer advance / refund payable
+  reason: string;
+  status: 'active' | 'deleted';
+  createdBy: string;
+  editedAt?: string | null;
+}
+
 export interface Expense {
   id: string;
   date: string;
@@ -145,13 +183,15 @@ export interface Payment {
   amount: number;
   mode: string;
   note: string;
+  /** Set on 'Sales Return' allocation rows: the return they belong to. */
+  returnId?: string | null;
 }
 
 export interface Movement {
   id: string;
   productId: string;
   date: string;
-  type: 'opening' | 'purchase' | 'sale' | 'adjustment' | 'void-purchase' | 'void-sale';
+  type: 'opening' | 'purchase' | 'sale' | 'adjustment' | 'void-purchase' | 'void-sale' | 'sales-return' | 'void-sales-return';
   qty: number; // signed
   rate: number | null;
   ref: string;
@@ -191,6 +231,7 @@ export interface Settings {
   defaultLowStock: number;
   nextBillSeq: number;
   nextEstimateSeq?: number;
+  nextReturnSeq?: number;
   // Added in polish pass — optional so first-draft saved data still loads.
   receiptSize?: ReceiptSize;
   lastBackupAt?: string | null;
@@ -208,6 +249,7 @@ export interface State {
   customers: Party[];
   purchases: Purchase[];
   sales: Sale[];
+  salesReturns?: SalesReturn[];
   estimates?: Estimate[];
   expenses: Expense[];
   payments: Payment[];
@@ -818,6 +860,7 @@ export function addSale(state: State, input: SaleInput): { state: State; sale: S
   const items: SaleItem[] = [...merged.values()].map((it) => {
     const product = s.products.find((p) => p.id === it.productId)!;
     return {
+      id: uid('sitem'),
       productId: product.id,
       productName: product.name,
       qty: it.qty,
@@ -889,6 +932,9 @@ export function voidSale(state: State, saleId: string): State {
   const s = clone(state);
   const sale = s.sales.find((x) => x.id === saleId);
   if (!sale || sale.status !== 'active') throw new Error('Only an active order can be voided');
+  if (activeReturnsForSale(s, saleId).length > 0) {
+    throw new Error('This order has a sales return against it. Delete the return first, then void the order.');
+  }
   sale.status = 'void';
   for (const it of sale.items) {
     const product = s.products.find((p) => p.id === it.productId);
@@ -897,6 +943,424 @@ export function voidSale(state: State, saleId: string): State {
     addMovement(s, product, todayStr(), 'void-sale', it.qty, it.rate, `Void order ${sale.billNo}`);
   }
   return s;
+}
+
+
+// ---------- sales returns ----------
+// A customer brings back part (or all) of an order. Stock goes back on
+// the shelf at the original cost snapshot (average cost does not move),
+// the credit value is the billed rate less the same proportional share
+// of the order discount, and settlement is either adjusted against the
+// customer's dues (excess kept as advance) or refunded now. Every number
+// that reads sales — P&L, dashboard, day closing, product totals,
+// customer dues — nets returns off on the return date.
+
+export function activeSalesReturns(state: State): SalesReturn[] {
+  return (state.salesReturns || []).filter((r) => r.status === 'active');
+}
+
+export function activeReturnsForSale(state: State, saleId: string): SalesReturn[] {
+  return activeSalesReturns(state).filter((r) => r.saleId === saleId);
+}
+
+export interface ReturnableLine {
+  item: SaleItem;
+  soldQty: number;
+  returnedQty: number;
+  remainingQty: number;
+}
+
+/** Per-line sold / already-returned / still-returnable for one order. */
+export function returnableLines(
+  state: State,
+  sale: Sale,
+  excludeReturnId?: string,
+): ReturnableLine[] {
+  const returns = activeReturnsForSale(state, sale.id)
+    .filter((r) => r.id !== excludeReturnId);
+  return sale.items.map((item) => {
+    const returnedQty = round2(returns.reduce((a, r) => a + r.items
+      .filter((i) => i.productId === item.productId && round2(i.rate) === round2(item.rate))
+      .reduce((x, i) => x + i.qty, 0), 0));
+    return {
+      item,
+      soldQty: item.qty,
+      returnedQty,
+      remainingQty: round2(Math.max(item.qty - returnedQty, 0)),
+    };
+  });
+}
+
+export type OrderReturnStatus = 'none' | 'partial' | 'full';
+
+export function orderReturnStatus(state: State, sale: Sale): OrderReturnStatus {
+  const lines = returnableLines(state, sale);
+  if (lines.every((l) => l.returnedQty <= 0)) return 'none';
+  if (lines.every((l) => l.remainingQty <= 0)) return 'full';
+  return 'partial';
+}
+
+/** Order total after returns against it. */
+export function netOrderTotal(state: State, sale: Sale): number {
+  return round2(sale.total
+    - activeReturnsForSale(state, sale.id).reduce((a, r) => a + r.total, 0));
+}
+
+/** Advance / refund-payable balance held for a customer. */
+export function customerAdvance(state: State, customerId: string): number {
+  const credited = activeSalesReturns(state)
+    .filter((r) => r.customerId === customerId)
+    .reduce((a, r) => a + r.advanceAmount, 0);
+  const used = state.payments
+    .filter((p) => p.partyType === 'customer' && p.partyId === customerId
+      && p.mode === 'Customer Advance')
+    .reduce((a, p) => a + p.amount, 0);
+  return round2(credited - used);
+}
+
+export interface SalesReturnInput {
+  saleId: string;
+  date: string;
+  items: { productId: string; rate: number; qty: number }[];
+  settlement: ReturnSettlement;
+  refundMode?: string;
+  reason?: string;
+  createdBy: string;
+}
+
+interface ComputedReturn {
+  items: SalesReturnItem[];
+  subtotal: number;
+  discountShare: number;
+  total: number;
+}
+
+function computeReturn(
+  s: State,
+  sale: Sale,
+  inputItems: SalesReturnInput['items'],
+  excludeReturnId?: string,
+): ComputedReturn {
+  const wanted = inputItems.filter((i) => round2(i.qty) > 0);
+  if (wanted.length === 0) throw new Error('Enter return qty for at least one item');
+  const lines = returnableLines(s, sale, excludeReturnId);
+  const items: SalesReturnItem[] = [];
+  for (const w of wanted) {
+    const line = lines.find((l) => l.item.productId === w.productId
+      && round2(l.item.rate) === round2(w.rate));
+    if (!line) throw new Error('One of the returned items is not on this order');
+    const qty = round2(w.qty);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      throw new Error(`Return qty must be more than 0 for ${line.item.productName}`);
+    }
+    if (qty > line.remainingQty + 0.001) {
+      throw new Error(
+        `Only ${line.remainingQty} of ${line.item.productName} can still be returned on this order (sold ${line.soldQty}, already returned ${line.returnedQty}).`,
+      );
+    }
+    items.push({
+      saleItemId: line.item.id || null,
+      productId: line.item.productId,
+      productName: line.item.productName,
+      qty,
+      rate: line.item.rate,
+      amount: round2(qty * line.item.rate),
+      netAmount: 0, // filled below once the discount share is known
+      avgCost: line.item.avgCost,
+    });
+  }
+  const subtotal = round2(items.reduce((a, i) => a + i.amount, 0));
+  // Net credit = gross less the same proportional share of the order
+  // discount. Computed cumulatively so returning everything, in any
+  // number of partial returns, credits exactly the order total.
+  const prevReturns = activeReturnsForSale(s, sale.id)
+    .filter((r) => r.id !== excludeReturnId);
+  const prevGross = round2(prevReturns.reduce((a, r) => a + r.subtotal, 0));
+  const prevNet = round2(prevReturns.reduce((a, r) => a + r.total, 0));
+  const factor = sale.subtotal > 0 ? sale.total / sale.subtotal : 1;
+  const total = round2(round2((prevGross + subtotal) * factor) - prevNet);
+  let allocated = 0;
+  items.forEach((it, idx) => {
+    if (idx === items.length - 1) {
+      it.netAmount = round2(total - allocated);
+    } else {
+      it.netAmount = round2(it.amount * factor);
+      allocated = round2(allocated + it.netAmount);
+    }
+  });
+  return { items, subtotal, discountShare: round2(subtotal - total), total };
+}
+
+/**
+ * Apply settlement: 'adjust' credits the customer's dues (this order
+ * first, then oldest other dues) as 'Sales Return' payment rows so every
+ * due figure updates; any excess is kept as advance. 'refund' hands the
+ * full credit back now in the chosen mode and leaves dues untouched.
+ */
+function settleReturn(
+  s: State,
+  ret: SalesReturn,
+  settlement: ReturnSettlement,
+  refundMode: string,
+): void {
+  ret.settlement = settlement;
+  if (settlement === 'refund') {
+    if (!['Cash', 'UPI', 'Card', 'Bank Transfer'].includes(refundMode)) {
+      throw new Error('Choose how the refund was given (Cash, UPI, Card or Bank Transfer)');
+    }
+    ret.adjustedAmount = 0;
+    ret.advanceAmount = 0;
+    ret.refundAmount = ret.total;
+    ret.refundMode = refundMode;
+    return;
+  }
+  ret.refundAmount = 0;
+  ret.refundMode = '';
+  let remaining = ret.total;
+  const customerId = ret.customerId;
+  const bills = s.sales
+    .filter((x) => x.status === 'active' && x.customerId === customerId)
+    .sort((a, b) => (a.id === ret.saleId ? -1 : b.id === ret.saleId ? 1
+      : a.date.localeCompare(b.date) || a.billNo.localeCompare(b.billNo)));
+  for (const bill of bills) {
+    if (remaining <= 0) break;
+    const due = billDue(s, bill);
+    const alloc = round2(Math.min(due, remaining));
+    if (alloc <= 0) continue;
+    s.payments.push({
+      id: uid('pay'),
+      partyType: 'customer',
+      partyId: customerId || '',
+      partyName: ret.customerName,
+      billId: bill.id,
+      billNo: bill.billNo,
+      date: ret.date,
+      amount: alloc,
+      mode: 'Sales Return',
+      note: `Sales return ${ret.returnNo} against ${ret.billNo}`,
+      returnId: ret.id,
+    });
+    remaining = round2(remaining - alloc);
+  }
+  ret.adjustedAmount = round2(ret.total - remaining);
+  ret.advanceAmount = remaining;
+}
+
+export function addSalesReturn(
+  state: State,
+  input: SalesReturnInput,
+): { state: State; salesReturn: SalesReturn } {
+  const s = clone(state);
+  s.salesReturns = s.salesReturns || [];
+  const sale = s.sales.find((x) => x.id === input.saleId);
+  if (!sale) throw new Error('Order not found');
+  if (sale.status !== 'active') {
+    throw new Error('Items can be returned only against an active order');
+  }
+  const date = validDateOrToday(input.date);
+  if (date < sale.date) {
+    throw new Error('Return date cannot be before the order date');
+  }
+  const computed = computeReturn(s, sale, input.items);
+  const seq = s.settings.nextReturnSeq || 1;
+  s.settings.nextReturnSeq = seq + 1;
+  const ret: SalesReturn = {
+    id: uid('ret'),
+    returnNo: `RET-${String(seq).padStart(4, '0')}`,
+    saleId: sale.id,
+    billNo: sale.billNo,
+    customerId: sale.customerId,
+    customerName: sale.customerName,
+    customerPhone: sale.customerPhone,
+    date,
+    items: computed.items,
+    subtotal: computed.subtotal,
+    discountShare: computed.discountShare,
+    total: computed.total,
+    settlement: input.settlement,
+    adjustedAmount: 0,
+    refundAmount: 0,
+    refundMode: '',
+    advanceAmount: 0,
+    reason: String(input.reason || '').trim(),
+    status: 'active',
+    createdBy: input.createdBy,
+  };
+  s.salesReturns.push(ret);
+  settleReturn(s, ret, input.settlement, String(input.refundMode || ''));
+  for (const it of ret.items) {
+    const product = s.products.find((x) => x.id === it.productId);
+    if (!product) continue;
+    product.stock = round2(product.stock + it.qty);
+    addMovement(s, product, ret.date, 'sales-return', it.qty, it.rate,
+      `Sales return ${ret.returnNo} against ${sale.billNo}`, ret.reason);
+  }
+  return { state: s, salesReturn: ret };
+}
+
+/** Delete a return (owner): stock, dues, advance and profit all reverse. */
+export function deleteSalesReturn(state: State, returnId: string): State {
+  const s = clone(state);
+  s.salesReturns = s.salesReturns || [];
+  const ret = s.salesReturns.find((r) => r.id === returnId);
+  if (!ret || ret.status !== 'active') throw new Error('Sales return not found');
+  if (ret.customerId && ret.advanceAmount > 0
+      && customerAdvance(s, ret.customerId) < ret.advanceAmount - 0.001) {
+    throw new Error(
+      'This return\'s advance has already been used against a due. It cannot be deleted now.',
+    );
+  }
+  for (const it of ret.items) {
+    const product = s.products.find((x) => x.id === it.productId);
+    if (product && product.stock < it.qty) {
+      throw new Error(
+        `Cannot delete: only ${product.stock} ${product.unit} of ${product.name} left, but this return added ${it.qty}. Some returned stock is already sold.`,
+      );
+    }
+  }
+  ret.status = 'deleted';
+  s.payments = s.payments.filter((p) => p.returnId !== ret.id);
+  for (const it of ret.items) {
+    const product = s.products.find((x) => x.id === it.productId);
+    if (!product) continue;
+    product.stock = round2(product.stock - it.qty);
+    addMovement(s, product, todayStr(), 'void-sales-return', -it.qty, it.rate,
+      `Sales return deleted ${ret.returnNo} against ${ret.billNo}`);
+  }
+  return s;
+}
+
+/** Edit a return (owner): same RET number, everything recomputed. */
+export function updateSalesReturn(
+  state: State,
+  returnId: string,
+  input: Omit<SalesReturnInput, 'saleId' | 'createdBy'>,
+): State {
+  const s = clone(state);
+  s.salesReturns = s.salesReturns || [];
+  const ret = s.salesReturns.find((r) => r.id === returnId);
+  if (!ret || ret.status !== 'active') throw new Error('Sales return not found');
+  const sale = s.sales.find((x) => x.id === ret.saleId);
+  if (!sale || sale.status !== 'active') {
+    throw new Error('The order for this return is no longer active');
+  }
+  const date = validDateOrToday(input.date, ret.date);
+  if (date < sale.date) throw new Error('Return date cannot be before the order date');
+  const computed = computeReturn(s, sale, input.items, ret.id);
+
+  // Stock moves only by the difference between old and new return qty.
+  const oldQty = new Map<string, number>();
+  for (const it of ret.items) oldQty.set(it.productId, round2((oldQty.get(it.productId) || 0) + it.qty));
+  const newQty = new Map<string, number>();
+  for (const it of computed.items) newQty.set(it.productId, round2((newQty.get(it.productId) || 0) + it.qty));
+  for (const productId of new Set([...oldQty.keys(), ...newQty.keys()])) {
+    const product = s.products.find((x) => x.id === productId);
+    if (!product) continue;
+    const delta = round2((newQty.get(productId) || 0) - (oldQty.get(productId) || 0));
+    if (round2(product.stock + delta) < 0) {
+      throw new Error(
+        `Cannot save: ${product.name} stock would go below 0. Some returned stock is already sold.`,
+      );
+    }
+  }
+
+  // Reverse old settlement, apply the new one, then check the advance
+  // balance never goes negative (advance already used against dues).
+  s.payments = s.payments.filter((p) => p.returnId !== ret.id);
+  Object.assign(ret, {
+    date,
+    items: computed.items,
+    subtotal: computed.subtotal,
+    discountShare: computed.discountShare,
+    total: computed.total,
+    reason: String(input.reason || '').trim(),
+    editedAt: todayStr(),
+  });
+  settleReturn(s, ret, input.settlement, String(input.refundMode || ''));
+  if (ret.customerId && customerAdvance(s, ret.customerId) < -0.001) {
+    throw new Error(
+      'This return\'s advance has already been used against a due, so it cannot be reduced this much.',
+    );
+  }
+  for (const productId of new Set([...oldQty.keys(), ...newQty.keys()])) {
+    const product = s.products.find((x) => x.id === productId);
+    if (!product) continue;
+    const delta = round2((newQty.get(productId) || 0) - (oldQty.get(productId) || 0));
+    if (delta === 0) continue;
+    product.stock = round2(product.stock + delta);
+    addMovement(s, product, date, 'sales-return', delta, null,
+      `Sales return edited ${ret.returnNo} against ${ret.billNo}`);
+  }
+  return s;
+}
+
+/** Use a customer's advance balance against their oldest dues. */
+export function applyCustomerAdvance(
+  state: State,
+  customerId: string,
+  amount: number,
+  date?: string,
+): State {
+  const s = clone(state);
+  const customer = s.customers.find((c) => c.id === customerId);
+  if (!customer) throw new Error('Customer not found');
+  const amt = assertPositive(amount, 'Advance amount');
+  const advance = customerAdvance(s, customerId);
+  if (amt > advance + 0.001) {
+    throw new Error(`Amount is more than the advance balance (${fmtMoney(advance)})`);
+  }
+  const due = partyDue(s, 'customer', customerId);
+  if (due <= 0) throw new Error('No due amount pending for this customer');
+  if (amt > due + 0.001) {
+    throw new Error(`Amount is more than total due (${fmtMoney(due)})`);
+  }
+  let remaining = amt;
+  const bills = s.sales
+    .filter((x) => x.status === 'active' && x.customerId === customerId)
+    .sort((a, b) => a.date.localeCompare(b.date) || a.billNo.localeCompare(b.billNo));
+  for (const bill of bills) {
+    if (remaining <= 0) break;
+    const alloc = round2(Math.min(billDue(s, bill), remaining));
+    if (alloc <= 0) continue;
+    s.payments.push({
+      id: uid('pay'),
+      partyType: 'customer',
+      partyId: customerId,
+      partyName: customer.name,
+      billId: bill.id,
+      billNo: bill.billNo,
+      date: validDateOrToday(date),
+      amount: alloc,
+      mode: 'Customer Advance',
+      note: 'Advance adjusted against due',
+      returnId: null,
+    });
+    remaining = round2(remaining - alloc);
+  }
+  return s;
+}
+
+/** Plain-text return slip for WhatsApp / copy. Never contains cost. */
+export function returnShareText(state: State, ret: SalesReturn): string {
+  const lines = [
+    `*${state.settings.shopName}*`,
+    '*ESTIMATE*',
+    `Sales Return ${ret.returnNo} · ${fmtDate(ret.date)}`,
+    `Against Order ${ret.billNo}`,
+    `Customer: ${ret.customerName}${ret.customerPhone ? ` (${ret.customerPhone})` : ''}`,
+    '--------------------------',
+    ...ret.items.map((i) => `${i.productName} x ${i.qty} @ ${fmtMoney(i.rate)} = ${fmtMoney(i.amount)}`),
+    '--------------------------',
+    ...(ret.discountShare > 0
+      ? [`Subtotal: ${fmtMoney(ret.subtotal)}`, `Discount share: -${fmtMoney(ret.discountShare)}`]
+      : []),
+    `*Return Total: ${fmtMoney(ret.total)}*`,
+    ...(ret.adjustedAmount > 0 ? [`Adjusted against due: ${fmtMoney(ret.adjustedAmount)}`] : []),
+    ...(ret.refundAmount > 0 ? [`Refund given (${ret.refundMode}): ${fmtMoney(ret.refundAmount)}`] : []),
+    ...(ret.advanceAmount > 0 ? [`Kept as advance: ${fmtMoney(ret.advanceAmount)}`] : []),
+    ...(ret.reason ? [`Reason: ${ret.reason}`] : []),
+  ];
+  return lines.join('\n');
 }
 
 // ---------- expenses / parties / payments ----------
@@ -1037,6 +1501,10 @@ export interface PartySummary {
   totalPaid: number;
   due: number;
   billCount: number;
+  /** Customer only: sales-return credit kept as advance / refund payable. */
+  advance: number;
+  /** Customer only: total sales-return credit against this customer. */
+  returnsTotal: number;
 }
 
 export function partySummaries(state: State, type: 'supplier' | 'customer'): PartySummary[] {
@@ -1060,12 +1528,38 @@ export function partySummaries(state: State, type: 'supplier' | 'customer'): Par
   return parties
     .map((party) => {
       const bills = billsByParty.get(party.id) || [];
-      const totalBilled = round2(bills.reduce((a, b) => a + b.total, 0));
       const due = round2(bills.reduce(
         (a, b) => a + Math.max(b.total - b.paid - (paidByBill.get(b.id) || 0), 0),
         0,
       ));
-      return { party, totalBilled, totalPaid: round2(totalBilled - due), due, billCount: bills.length };
+      if (type === 'customer') {
+        const returns = activeSalesReturns(state).filter((r) => r.customerId === party.id);
+        const returnsTotal = round2(returns.reduce((a, r) => a + r.total, 0));
+        const refunds = round2(returns.reduce((a, r) => a + r.refundAmount, 0));
+        const totalBilled = round2(bills.reduce((a, b) => a + b.total, 0) - returnsTotal);
+        // Money actually received: paid at bill time + later cash/UPI
+        // payments (return adjustments and advance use are not cash),
+        // less refunds handed back.
+        const received = round2(
+          bills.reduce((a, b) => a + b.paid, 0)
+          + state.payments
+            .filter((x) => x.partyType === 'customer' && x.partyId === party.id
+              && x.mode !== 'Sales Return' && x.mode !== 'Customer Advance'
+              && bills.some((b) => b.id === x.billId))
+            .reduce((a, x) => a + x.amount, 0)
+          - refunds,
+        );
+        return {
+          party, totalBilled, totalPaid: received, due,
+          billCount: bills.length,
+          advance: customerAdvance(state, party.id), returnsTotal,
+        };
+      }
+      const totalBilled = round2(bills.reduce((a, b) => a + b.total, 0));
+      return {
+        party, totalBilled, totalPaid: round2(totalBilled - due), due,
+        billCount: bills.length, advance: 0, returnsTotal: 0,
+      };
     })
     .sort((a, b) => b.due - a.due || a.party.name.localeCompare(b.party.name));
 }
@@ -1091,7 +1585,11 @@ export function partyDue(
 // ---------- reports ----------
 
 export interface ProfitLoss {
+  /** Net sales: gross sales less sales returns in the period. */
   salesTotal: number;
+  grossSales: number;
+  salesReturns: number;
+  salesReturnsCount: number;
   salesCount: number;
   cogs: number;
   grossProfit: number;
@@ -1110,7 +1608,10 @@ export function profitLoss(state: State, from: string, to: string): ProfitLoss {
   const purchases = state.purchases.filter((p) => p.status === 'active' && inRange(p.date));
   const expenses = state.expenses.filter((e) => inRange(e.date));
 
-  const salesTotal = round2(sales.reduce((a, x) => a + x.total, 0));
+  const grossSales = round2(sales.reduce((a, x) => a + x.total, 0));
+  const returns = activeSalesReturns(state).filter((r) => inRange(r.date));
+  const salesReturns = round2(returns.reduce((a, r) => a + r.total, 0));
+  const salesTotal = round2(grossSales - salesReturns);
   let cogs = 0;
   const byProduct = new Map<string, { name: string; qty: number; sales: number; profit: number }>();
   const byCategory = new Map<string, number>();
@@ -1131,12 +1632,31 @@ export function profitLoss(state: State, from: string, to: string): ProfitLoss {
       byCategory.set(cat, (byCategory.get(cat) || 0) + netSales);
     }
   }
+  // Returns reverse sales and COGS (at the original cost snapshot) on
+  // the return date, product and category rows included.
+  for (const ret of returns) {
+    for (const it of ret.items) {
+      const cost = it.qty * it.avgCost;
+      cogs -= cost;
+      const row = byProduct.get(it.productId)
+        || { name: it.productName, qty: 0, sales: 0, profit: 0 };
+      row.qty -= it.qty;
+      row.sales -= it.netAmount;
+      row.profit -= it.netAmount - cost;
+      byProduct.set(it.productId, row);
+      const cat = catOf.get(it.productId) || 'Other';
+      byCategory.set(cat, (byCategory.get(cat) || 0) - it.netAmount);
+    }
+  }
   cogs = round2(cogs);
   const grossProfit = round2(salesTotal - cogs);
   const expensesTotal = round2(expenses.reduce((a, e) => a + e.amount, 0));
 
   return {
     salesTotal,
+    grossSales,
+    salesReturns,
+    salesReturnsCount: returns.length,
     salesCount: sales.length,
     cogs,
     grossProfit,
@@ -1227,6 +1747,7 @@ function baseSettings(): Settings {
     defaultLowStock: 10,
     nextBillSeq: 1,
     nextEstimateSeq: 1,
+    nextReturnSeq: 1,
     receiptSize: 'a4',
     lastBackupAt: null,
     setupDismissed: false,
@@ -1244,6 +1765,7 @@ export function emptyState(): State {
     customers: [],
     purchases: [],
     sales: [],
+    salesReturns: [],
     estimates: [],
     expenses: [],
     payments: [],
@@ -1502,6 +2024,12 @@ export function whatsappLink(phone: string, text: string): string | null {
 /** Plain-text bill for WhatsApp / copy. Never contains cost or profit. */
 export function billShareText(state: State, sale: Sale): string {
   const due = billDue(state, sale);
+  const returns = activeReturnsForSale(state, sale.id);
+  const returnedTotal = round2(returns.reduce((a, r) => a + r.total, 0));
+  const actualPaid = round2(sale.paid + state.payments
+    .filter((p) => p.billId === sale.id
+      && p.mode !== 'Sales Return' && p.mode !== 'Customer Advance')
+    .reduce((a, p) => a + p.amount, 0));
   const lines = [
     `*${state.settings.shopName}*`,
     '*ESTIMATE*',
@@ -1514,9 +2042,15 @@ export function billShareText(state: State, sale: Sale): string {
     `Subtotal: ${fmtMoney(sale.subtotal)}`,
     ...(sale.discount > 0 ? [`Discount: -${fmtMoney(sale.discount)}`] : []),
     `*Total: ${fmtMoney(sale.total)}*`,
+    ...(returnedTotal > 0
+      ? [
+          `Less: Sales return (${returns.map((r) => r.returnNo).join(', ')}): -${fmtMoney(returnedTotal)}`,
+          `*Net Total: ${fmtMoney(round2(sale.total - returnedTotal))}*`,
+        ]
+      : []),
     ...(sale.status === 'active'
       ? [
-          `Paid (${sale.paymentMode}): ${fmtMoney(round2(sale.total - due))}`,
+          `Paid (${sale.paymentMode}): ${fmtMoney(actualPaid)}`,
           ...(due > 0 ? [`*Due: ${fmtMoney(due)}*`] : ['Paid in full. Thank you!']),
         ]
       : []),
@@ -1547,7 +2081,13 @@ export function reorderListText(state: State): string {
 
 export interface DayClosing {
   date: string;
+  /** Net sales for the day: gross orders less sales returns. */
   salesTotal: number;
+  grossSales: number;
+  returnsTotal: number;
+  returnsCount: number;
+  refundsByMode: Record<string, number>;
+  refundsTotal: number;
   billsCount: number;
   collectionByMode: Record<string, number>;
   collectionTotal: number;
@@ -1571,8 +2111,20 @@ export function dayClosing(state: State, date: string): DayClosing {
   const bucket = (mode: string) => (mode in collectionByMode ? mode : 'Other');
   for (const s of sales) collectionByMode[bucket(s.paymentMode)] += s.paid;
   for (const p of state.payments) {
-    if (p.partyType === 'customer' && p.date === date) collectionByMode[bucket(p.mode)] += p.amount;
+    // Return adjustments / advance use move no cash — not collection.
+    if (p.partyType === 'customer' && p.date === date
+        && p.mode !== 'Sales Return' && p.mode !== 'Customer Advance') {
+      collectionByMode[bucket(p.mode)] += p.amount;
+    }
   }
+  const dayReturns = activeSalesReturns(state).filter((r) => r.date === date);
+  const refundsByMode: Record<string, number> = { Cash: 0, UPI: 0, Card: 0, 'Bank Transfer': 0, Other: 0 };
+  for (const r of dayReturns) {
+    if (r.refundAmount > 0) refundsByMode[bucket(r.refundMode)] += r.refundAmount;
+  }
+  for (const k of Object.keys(refundsByMode)) refundsByMode[k] = round2(refundsByMode[k]);
+  const refundsTotal = round2(Object.values(refundsByMode).reduce((a, v) => a + v, 0));
+  const returnsTotal = round2(dayReturns.reduce((a, r) => a + r.total, 0));
   for (const k of Object.keys(collectionByMode)) collectionByMode[k] = round2(collectionByMode[k]);
   const collectionTotal = round2(Object.values(collectionByMode).reduce((a, v) => a + v, 0));
   const expensesTotal = round2(expenses.reduce((a, e) => a + e.amount, 0));
@@ -1580,17 +2132,22 @@ export function dayClosing(state: State, date: string): DayClosing {
     purchases.reduce((a, p) => a + p.paid, 0) +
       state.payments.filter((p) => p.partyType === 'supplier' && p.date === date).reduce((a, p) => a + p.amount, 0),
   );
-  const salesTotal = round2(sales.reduce((a, s) => a + s.total, 0));
+  const grossSales = round2(sales.reduce((a, s) => a + s.total, 0));
   return {
     date,
-    salesTotal,
+    salesTotal: round2(grossSales - returnsTotal),
+    grossSales,
+    returnsTotal,
+    returnsCount: dayReturns.length,
+    refundsByMode,
+    refundsTotal,
     billsCount: sales.length,
     collectionByMode,
     collectionTotal,
     expensesTotal,
     purchasesPaid,
     purchasesTotal: round2(purchases.reduce((a, p) => a + p.total, 0)),
-    netCash: round2(collectionTotal - expensesTotal - purchasesPaid),
+    netCash: round2(collectionTotal - refundsTotal - expensesTotal - purchasesPaid),
     duesCreated: round2(sales.reduce((a, s) => {
       const paidByThatDay = state.payments
         .filter((payment) => payment.billId === s.id && payment.date <= date)
@@ -1611,7 +2168,11 @@ export function dayClosingText(state: State, date: string): string {
     fmtDate(date),
     '--------------------------',
     `Sales: ${fmtMoney(d.salesTotal)} (${d.billsCount} orders)`,
+    ...(d.returnsTotal > 0
+      ? [`Sales returns: -${fmtMoney(d.returnsTotal)} (${d.returnsCount})`]
+      : []),
     `Collection: ${fmtMoney(d.collectionTotal)}${modes ? ` (${modes})` : ''}`,
+    ...(d.refundsTotal > 0 ? [`Refunds given: -${fmtMoney(d.refundsTotal)}`] : []),
     `Expenses: ${fmtMoney(d.expensesTotal)}`,
     `Purchases paid: ${fmtMoney(d.purchasesPaid)}`,
     `*Net cash movement: ${fmtMoney(d.netCash)}*`,
@@ -1624,6 +2185,7 @@ export function dayClosingText(state: State, date: string): string {
 export interface HomeSummary {
   salesToday: number;
   billsToday: number;
+  returnsToday: number;
   /** Owner only — null for employees so profit/dues never reach their screen. */
   netProfitToday: number | null;
   lowStockCount: number;
@@ -1644,9 +2206,12 @@ function totalDue(state: State, bills: (Purchase | Sale)[]): number {
 /** The few numbers the mobile home shows. Detail lives in Reports/lists. */
 export function homeSummary(state: State, date: string, isOwner: boolean): HomeSummary {
   const sales = state.sales.filter((x) => x.status === 'active' && x.date === date);
+  const returnsToday = round2(activeSalesReturns(state)
+    .filter((r) => r.date === date).reduce((a, r) => a + r.total, 0));
   return {
-    salesToday: round2(sales.reduce((a, x) => a + x.total, 0)),
+    salesToday: round2(sales.reduce((a, x) => a + x.total, 0) - returnsToday),
     billsToday: sales.length,
+    returnsToday,
     netProfitToday: isOwner ? profitLoss(state, date, date).netProfit : null,
     lowStockCount: lowStockProducts(state).length,
     receivable: isOwner ? totalDue(state, state.sales) : null,
@@ -1655,7 +2220,7 @@ export function homeSummary(state: State, date: string, isOwner: boolean): HomeS
 }
 
 export interface HomeActivityItem {
-  kind: 'sale' | 'purchase' | 'expense';
+  kind: 'sale' | 'purchase' | 'expense' | 'return';
   id: string;
   date: string;
   title: string;
@@ -1683,6 +2248,13 @@ export function recentActivity(
       kind: 'sale', id: x.id, date: x.date, seq: i,
       title: `Order ${x.billNo}`, sub: x.customerName, amount: x.total,
       view: 'sale', param: x.id,
+    });
+  });
+  activeSalesReturns(state).forEach((r, i) => {
+    tagged.push({
+      kind: 'return', id: r.id, date: r.date, seq: 5000 + i,
+      title: `Sales Return ${r.returnNo}`, sub: `${r.customerName} · against ${r.billNo}`,
+      amount: r.total, view: 'return', param: r.id,
     });
   });
   if (isOwner) {
@@ -1756,6 +2328,9 @@ export function normalizeState(parsed: State): State {
   if (raw.estimates !== undefined && !Array.isArray(raw.estimates)) {
     throw new Error('This backup file has invalid estimates. Nothing was restored.');
   }
+  if (raw.salesReturns !== undefined && !Array.isArray(raw.salesReturns)) {
+    throw new Error('This backup file has invalid sales returns. Nothing was restored.');
+  }
   if (raw.categories !== undefined && !Array.isArray(raw.categories)) {
     throw new Error('This backup file has invalid categories. Nothing was restored.');
   }
@@ -1765,6 +2340,8 @@ export function normalizeState(parsed: State): State {
 
   const s = clone(parsed);
   s.estimates = Array.isArray(s.estimates) ? s.estimates : [];
+  // Old backups have no sales returns — they restore with none.
+  s.salesReturns = Array.isArray(s.salesReturns) ? s.salesReturns : [];
   s.categories = Array.isArray(s.categories)
     ? s.categories.filter((c) => typeof c === 'string')
     : [];
@@ -1792,6 +2369,7 @@ export function normalizeState(parsed: State): State {
   }, 0);
   const billSeq = seqFrom(s.sales.map((x) => x.billNo), s.settings.invoicePrefix);
   const estimateSeq = seqFrom(s.estimates.map((x) => x.estimateNo), 'EST-');
+  const returnSeq = seqFrom((s.salesReturns || []).map((x) => x.returnNo), 'RET-');
   s.settings.nextBillSeq = Math.max(
     1,
     finiteNumber(s.settings.nextBillSeq) ? Math.round(s.settings.nextBillSeq) : 1,
@@ -1801,6 +2379,11 @@ export function normalizeState(parsed: State): State {
     1,
     finiteNumber(s.settings.nextEstimateSeq) ? Math.round(s.settings.nextEstimateSeq) : 1,
     estimateSeq + 1,
+  );
+  s.settings.nextReturnSeq = Math.max(
+    1,
+    finiteNumber(s.settings.nextReturnSeq) ? Math.round(s.settings.nextReturnSeq) : 1,
+    returnSeq + 1,
   );
 
   s.categories = allCategories(s);
@@ -2025,6 +2608,9 @@ export function deleteSale(state: State, saleId: string): State {
   if (!sale || sale.status !== 'active') {
     throw new Error('Only an active order can be deleted');
   }
+  if (activeReturnsForSale(s, saleId).length > 0) {
+    throw new Error('This order has a sales return against it. Delete the return first, then delete the order.');
+  }
   sale.status = 'deleted';
   for (const it of sale.items) {
     const product = s.products.find((x) => x.id === it.productId);
@@ -2046,6 +2632,9 @@ export function updateSale(state: State, saleId: string, input: SaleInput): Stat
   const sale = s.sales.find((x) => x.id === saleId);
   if (!sale || sale.status !== 'active') {
     throw new Error('Only an active order can be edited');
+  }
+  if (activeReturnsForSale(s, saleId).length > 0) {
+    throw new Error('This order has a sales return against it, so it cannot be edited. Delete the return first if the order itself was wrong.');
   }
   const phone = normalizePartyPhone(input.customerPhone || '');
   if (!phone) throw new Error('Enter the customer mobile number (10 digits)');
@@ -2073,7 +2662,10 @@ export function updateSale(state: State, saleId: string, input: SaleInput): Stat
   }
   const items: SaleItem[] = [...merged.values()].map((it) => {
     const product = s.products.find((x) => x.id === it.productId)!;
+    const oldLine = sale.items.find((x) => x.productId === it.productId
+      && round2(x.rate) === round2(it.rate));
     return {
+      id: oldLine?.id || uid('sitem'),
       productId: product.id, productName: product.name, qty: it.qty,
       rate: it.rate, amount: round2(it.qty * it.rate),
       avgCost: oldCostByProduct.get(product.id) ?? product.avgCost,
@@ -2288,6 +2880,12 @@ export function updateParty(
         est.customerPhone = phone;
       }
     }
+    for (const ret of s.salesReturns || []) {
+      if (ret.customerId === id) {
+        ret.customerName = party.name;
+        ret.customerPhone = phone;
+      }
+    }
   } else {
     for (const pur of s.purchases) {
       if (pur.supplierId === id) pur.supplierName = party.name;
@@ -2309,6 +2907,14 @@ export function deleteParty(state: State, type: 'supplier' | 'customer', id: str
   const estimates = type === 'customer'
     ? (s.estimates || []).filter((e) => e.customerId === id)
     : [];
+  const returns = type === 'customer'
+    ? activeSalesReturns(s).filter((r) => r.customerId === id)
+    : [];
+  if (returns.length > 0) {
+    throw new Error(
+      `Cannot delete: this customer has ${returns.length} sales return${returns.length === 1 ? '' : 's'} in history. Keep the record so dues and advance stay correct.`,
+    );
+  }
   if (bills.length > 0 || estimates.length > 0) {
     throw new Error(
       `Cannot delete: this ${type} has ${bills.length} active bill${bills.length === 1 ? '' : 's'}` +
@@ -2392,6 +2998,9 @@ export function updatePayment(
   const s = clone(state);
   const payment = s.payments.find((x) => x.id === paymentId);
   if (!payment) throw new Error('Payment not found');
+  if (payment.mode === 'Sales Return' || payment.mode === 'Customer Advance') {
+    throw new Error('This is a sales-return adjustment, not a cash payment. Edit the sales return instead.');
+  }
   const amount = assertPositive(patch.amount ?? payment.amount, 'Payment amount');
   const mode = String(patch.mode ?? payment.mode ?? '').trim();
   if (!PAYMENT_MODES.includes(mode) || mode === 'Credit') {
@@ -2418,8 +3027,12 @@ export function updatePayment(
 
 export function deletePayment(state: State, paymentId: string): State {
   const s = clone(state);
-  if (!s.payments.some((x) => x.id === paymentId)) {
+  const payment = s.payments.find((x) => x.id === paymentId);
+  if (!payment) {
     throw new Error('Payment not found');
+  }
+  if (payment.mode === 'Sales Return' || payment.mode === 'Customer Advance') {
+    throw new Error('This is a sales-return adjustment, not a cash payment. Delete the sales return instead.');
   }
   s.payments = s.payments.filter((x) => x.id !== paymentId);
   return s;

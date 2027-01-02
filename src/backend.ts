@@ -24,6 +24,8 @@ import {
   type ProductInput,
   type ReceiptSize,
   type Role,
+  type SalesReturn,
+  type SalesReturnInput,
   type Settings,
   type State,
   type User,
@@ -89,6 +91,10 @@ export function plainError(err: unknown): string {
   }
   if (/idx_(customers|suppliers)_phone_unique|duplicate key.*phone/i.test(msg)) {
     return 'A party with this mobile number already exists.';
+  }
+  if (/sales_return|create_sales_return|update_sales_return|delete_sales_return|apply_customer_advance|next_return_seq/i.test(msg)
+      && /does not exist|not found|schema cache|relation/i.test(msg)) {
+    return 'Sales returns are not set up in the database yet. Run migration 0009 in Supabase, then try again.';
   }
   if (/foreign key|violates.*constraint|duplicate key|invalid input|syntax error|column .* does not exist|relation .* does not exist/i.test(msg)) {
     return 'This could not be saved because it conflicts with existing shop data. Refresh and check before trying again.';
@@ -249,6 +255,9 @@ export function rowsToState(rows: {
   sales: Record<string, unknown>[];
   saleItems: Record<string, unknown>[];
   saleItemCosts: Record<string, unknown>[]; // owner only; [] for employee
+  salesReturns?: Record<string, unknown>[];
+  salesReturnItems?: Record<string, unknown>[];
+  salesReturnItemCosts?: Record<string, unknown>[]; // owner only; [] for employee
   estimates: Record<string, unknown>[];
   estimateItems: Record<string, unknown>[];
   expenses: Record<string, unknown>[];
@@ -272,6 +281,10 @@ export function rowsToState(rows: {
   };
   const purchaseItemsByBill = groupItems(rows.purchaseItems, 'purchase_id');
   const saleItemsByBill = groupItems(rows.saleItems, 'sale_id');
+  const returnItemsByReturn = groupItems(rows.salesReturnItems || [], 'return_id');
+  const costByReturnItem = new Map(
+    (rows.salesReturnItemCosts || []).map((c) => [str(c.return_item_id), num(c.avg_cost)]),
+  );
   const estimateItemsByEstimate = groupItems(rows.estimateItems, 'estimate_id');
 
   const settings: Settings = rows.settings
@@ -284,6 +297,7 @@ export function rowsToState(rows: {
         defaultLowStock: rows.settings.default_low_stock === null || rows.settings.default_low_stock === undefined ? 10 : Math.max(0, num(rows.settings.default_low_stock)),
         nextBillSeq: Math.max(1, Math.round(num(rows.settings.next_bill_seq)) || 1),
         nextEstimateSeq: Math.max(1, Math.round(num(rows.settings.next_estimate_seq)) || 1),
+        nextReturnSeq: Math.max(1, Math.round(num(rows.settings.next_return_seq)) || 1),
         receiptSize: (['a4', '80mm', '58mm'].includes(str(rows.settings.receipt_size))
           ? str(rows.settings.receipt_size)
           : 'a4') as ReceiptSize,
@@ -363,6 +377,7 @@ export function rowsToState(rows: {
       date: dateOnly(r.date),
       items: (saleItemsByBill.get(str(r.id)) || [])
         .map((i) => ({
+          id: str(i.id),
           productId: str(i.product_id),
           productName: str(i.product_name),
           qty: num(i.qty),
@@ -379,6 +394,38 @@ export function rowsToState(rows: {
       createdBy: creatorName(r),
       editedAt: r.edited_at ? dateOnly(r.edited_at) : null,
       estimateId: r.estimate_id ? str(r.estimate_id) : null,
+    })),
+    salesReturns: (rows.salesReturns || []).map((r): SalesReturn => ({
+      id: str(r.id),
+      returnNo: str(r.return_no),
+      saleId: str(r.sale_id),
+      billNo: str(r.bill_no),
+      customerId: r.customer_id ? str(r.customer_id) : null,
+      customerName: str(r.customer_name),
+      customerPhone: str(r.customer_phone),
+      date: dateOnly(r.date),
+      items: (returnItemsByReturn.get(str(r.id)) || []).map((i) => ({
+        saleItemId: i.sale_item_id ? str(i.sale_item_id) : null,
+        productId: str(i.product_id),
+        productName: str(i.product_name),
+        qty: num(i.qty),
+        rate: num(i.rate),
+        amount: num(i.amount),
+        netAmount: num(i.net_amount),
+        avgCost: costByReturnItem.get(str(i.id)) ?? 0,
+      })),
+      subtotal: num(r.subtotal),
+      discountShare: num(r.discount_share),
+      total: num(r.total),
+      settlement: r.settlement === 'refund' ? 'refund' : 'adjust',
+      adjustedAmount: num(r.adjusted_amount),
+      refundAmount: num(r.refund_amount),
+      refundMode: str(r.refund_mode),
+      advanceAmount: num(r.advance_amount),
+      reason: str(r.reason),
+      status: r.status === 'deleted' ? 'deleted' : 'active',
+      createdBy: creatorName(r),
+      editedAt: r.edited_at ? dateOnly(r.edited_at) : null,
     })),
     estimates: rows.estimates.map((r): Estimate => ({
       id: str(r.id),
@@ -428,6 +475,7 @@ export function rowsToState(rows: {
       amount: num(r.amount),
       mode: str(r.mode) || 'Cash',
       note: str(r.note),
+      returnId: r.return_id ? str(r.return_id) : null,
     })),
     movements: rows.movements.map((r) => ({
       id: str(r.id),
@@ -485,6 +533,10 @@ export interface BackendApi {
     discount: number; paid: number; paymentMode: string;
     estimateId?: string; priceBasis?: 'estimate' | 'current';
   }, requestId?: string): Promise<{ id: string; billNo: string }>;
+  createSalesReturn(input: Omit<SalesReturnInput, 'createdBy'>, requestId?: string): Promise<{ id: string; returnNo: string }>;
+  updateSalesReturn(id: string, input: Omit<SalesReturnInput, 'saleId' | 'createdBy'>): Promise<void>;
+  deleteSalesReturn(id: string): Promise<void>;
+  applyCustomerAdvance(customerId: string, amount: number, date?: string, requestId?: string): Promise<void>;
   voidSale(id: string): Promise<void>;
   voidPurchase(id: string): Promise<void>;
   createEstimate(input: EstimateInput, requestId?: string): Promise<{ id: string; estimateNo: string }>;
@@ -614,6 +666,7 @@ export function createBackend(config: BackendConfig): BackendApi {
       const [
         profiles, categories, settingsRows, products, productCosts, suppliers, customers,
         purchases, purchaseItems, sales, saleItems, saleItemCosts,
+        salesReturns, salesReturnItems, salesReturnItemCosts,
         estimates, estimateItems, expenses,
         payments, movements, movementRates,
       ] = await Promise.all([
@@ -630,6 +683,9 @@ export function createBackend(config: BackendConfig): BackendApi {
         sel('sales', ['created_at', 'id']),
         sel('sale_items', ['seq']),
         isOwner ? sel('sale_item_costs', ['sale_item_id']) : Promise.resolve([]),
+        sel('sales_returns', ['created_at', 'id']),
+        sel('sales_return_items', ['seq']),
+        isOwner ? sel('sales_return_item_costs', ['return_item_id']) : Promise.resolve([]),
         sel('estimates', ['created_at', 'id']),
         sel('estimate_items', ['seq']),
         sel('expenses', ['created_at', 'id']),
@@ -643,6 +699,7 @@ export function createBackend(config: BackendConfig): BackendApi {
         settings: settingsRows[0] || null,
         products, productCosts, suppliers, customers, purchases,
         purchaseItems, sales, saleItems, saleItemCosts,
+        salesReturns, salesReturnItems, salesReturnItemCosts,
         estimates, estimateItems, expenses,
         payments, movements, movementRates,
       });
@@ -653,7 +710,7 @@ export function createBackend(config: BackendConfig): BackendApi {
         'profiles', 'shop_settings', 'products', 'suppliers',
         'customers', 'purchases', 'purchase_items', 'sales', 'sale_items',
         'expenses', 'payments', 'stock_movements', 'categories',
-        'estimates', 'estimate_items',
+        'estimates', 'estimate_items', 'sales_returns', 'sales_return_items',
       ];
       let timer: number | undefined;
       const debounced = () => {
@@ -762,6 +819,43 @@ export function createBackend(config: BackendConfig): BackendApi {
         p_request_id: requestId || null,
       })) as { id: string; billNo: string };
       return { id: String(data.id), billNo: String(data.billNo) };
+    },
+
+    async createSalesReturn(input, requestId) {
+      const data = (await rpc('create_sales_return', {
+        p_sale_id: input.saleId,
+        p_date: input.date,
+        p_items: input.items,
+        p_settlement: input.settlement,
+        p_refund_mode: input.refundMode || '',
+        p_reason: input.reason || '',
+        p_request_id: requestId || null,
+      })) as { id: string; returnNo: string };
+      return { id: String(data.id), returnNo: String(data.returnNo) };
+    },
+
+    async updateSalesReturn(id, input) {
+      await rpc('update_sales_return', {
+        p_return_id: id,
+        p_date: input.date,
+        p_items: input.items,
+        p_settlement: input.settlement,
+        p_refund_mode: input.refundMode || '',
+        p_reason: input.reason || '',
+      });
+    },
+
+    async deleteSalesReturn(id) {
+      await rpc('delete_sales_return', { p_return_id: id });
+    },
+
+    async applyCustomerAdvance(customerId, amount, date, requestId) {
+      await rpc('apply_customer_advance', {
+        p_customer_id: customerId,
+        p_amount: amount,
+        p_date: date || null,
+        p_request_id: requestId || null,
+      });
     },
 
     async voidSale(id) {

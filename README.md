@@ -147,6 +147,27 @@ the service-role/secret key). Without them the app shows the setup screen.
   for orders and estimates both); repeat order; receive due payments. Owner can edit an order (same order
   number, “Edited” marker, stock/cost/dues recalculated atomically) or
   delete it (stock restored, dues/profit removed, number never reused).
+- **Sales Returns** — **Return Items** on the Orders list and on any
+  order (owner and employee can create one at the counter): enter return
+  qty per line (rate locked to the billed rate, never more than sold
+  minus already returned; multiple partial returns allowed, estimates
+  cannot be returned). Return value is qty × billed rate minus the
+  proportional share of the order discount. Settlement: **Adjust
+  against due** (this order first, then oldest dues; any excess stays
+  as the customer's **advance balance**, usable later from the customer
+  page with **Use Advance**) or **Refund now** (Cash/UPI/Card/Bank
+  Transfer). Default is adjust when the customer owes, refund when fully
+  paid. Stock goes back (average cost unchanged), and every number
+  updates: order net total + Partially/Fully Returned status, customer
+  dues/advance, dashboard today sales/profit, Profit & Loss (Gross
+  sales, Less: Sales returns, Net sales; COGS reversed at the original
+  cost snapshot on the return date), Day Closing returns/refunds split,
+  product total sold and history. **Sales Returns** screen lists/searches
+  all returns (RET-0001…, never reused) with a printable return slip
+  (RTC Hardware / ESTIMATE heading, against Order ORD-xxxx) and
+  WhatsApp/copy text. Editing/deleting a return is owner-only and
+  reverses stock, dues, advance/refund and profit; an order with a
+  return cannot be edited/deleted until the return is deleted.
 - **Estimates** — **Order | Estimate** toggle on the order form, same flow
   (phone required, code entry, discount) but an estimate deducts **no
   stock**, has **no paid/due**, and does not affect profit, dues, day
@@ -171,7 +192,7 @@ the service-role/secret key). Without them the app shows the setup screen.
 - **Payments** — owner can edit amount/date/mode or delete a recorded
   payment; dues recalculate.
 - **Profit & Loss / Reports (owner only)** — Today / Week / Month / Custom:
-  sales, COGS, gross profit + margin, expenses, net profit/loss, purchases,
+  gross sales, less sales returns, net sales, COGS, gross profit + margin, expenses, net profit/loss, purchases,
   stock value, 7-day chart, top products, category sales, **Day Closing**
   (collection split, net cash movement, copyable summary), CSV downloads
   and print.
@@ -186,7 +207,8 @@ the service-role/secret key). Without them the app shows the setup screen.
 
 ### Owner vs Employee
 
-Employees can make orders, estimates and purchases, add/view expenses,
+Employees can make orders, estimates, purchases and sales returns
+(at the counter), add/view expenses,
 pick an existing category while adding products (only the owner can add
 categories, in Manage Categories), enter the opening stock price per
 piece while adding a product (stored for the owner's average cost;

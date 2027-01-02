@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  addCategory, addEstimate, addExpense, addParty, addProduct, addPurchase, addSale,
+  activeSalesReturns, addCategory, addEstimate, addExpense, addParty, addProduct,
+  addPurchase, addSale, addSalesReturn, applyCustomerAdvance, customerAdvance,
+  deleteSalesReturn, returnableLines,
   adjustStock, archiveProduct, billDue, billShareText, cancelEstimate, dayClosing,
   deleteCategory, deleteEstimate, deleteExpense, deleteParty, deletePayment,
   deletePurchase, deleteSale, discountAmount, dueReminderText, emptyState,
@@ -58,8 +60,11 @@ function invariants(s: State) {
       .reduce((a, i) => a + i.qty, 0);
     const adjustments = s.movements.filter((m) => m.productId === p.id && m.type === 'adjustment')
       .reduce((a, m) => a + m.qty, 0);
+    const returned = activeSalesReturns(s)
+      .flatMap((r) => r.items).filter((i) => i.productId === p.id)
+      .reduce((a, i) => a + i.qty, 0);
     // Import-update sets stock via adjustment, preserving this identity.
-    expect(round2(p.stock)).toBe(round2(p.openingStock + purchased - sold + adjustments));
+    expect(round2(p.stock)).toBe(round2(p.openingStock + purchased - sold + returned + adjustments));
     const movementSum = s.movements.filter((m) => m.productId === p.id)
       .reduce((a, m) => a + m.qty, 0);
     // Opening movement may or may not be present depending on creation path;
@@ -71,7 +76,15 @@ function invariants(s: State) {
   for (const type of ['customer', 'supplier'] as const) {
     for (const sum of partySummaries(s, type)) {
       expect(sum.due).toBeGreaterThanOrEqual(0);
-      expect(round2(sum.due)).toBe(round2(Math.max(sum.totalBilled - sum.totalPaid, 0)));
+      expect(sum.advance).toBeGreaterThanOrEqual(0);
+      if (type === 'supplier') {
+        expect(round2(sum.due)).toBe(round2(Math.max(sum.totalBilled - sum.totalPaid, 0)));
+      } else {
+        expect(sum.advance).toBe(customerAdvance(s, sum.party.id));
+        // Net billed = received - refunds already inside totalPaid, plus due,
+        // less return adjustments/advance credits not yet used.
+        expect(sum.due).toBeLessThanOrEqual(Math.max(sum.totalBilled + sum.returnsTotal, 0) + 0.01);
+      }
       expect(partyDue(s, type, sum.party.id)).toBe(sum.due);
     }
   }
@@ -82,13 +95,27 @@ function invariants(s: State) {
   }
   const pl = profitLoss(s, '2000-01-01', '2999-12-31');
   const activeSales = s.sales.filter((x) => x.status === 'active');
-  expect(pl.salesTotal).toBe(round2(activeSales.reduce((a, x) => a + x.total, 0)));
-  expect(pl.cogs).toBe(round2(activeSales.flatMap((x) => x.items)
-    .reduce((a, i) => a + i.qty * i.avgCost, 0)));
+  const returns = activeSalesReturns(s);
+  expect(pl.grossSales).toBe(round2(activeSales.reduce((a, x) => a + x.total, 0)));
+  expect(pl.salesReturns).toBe(round2(returns.reduce((a, r) => a + r.total, 0)));
+  expect(pl.salesTotal).toBe(round2(pl.grossSales - pl.salesReturns));
+  expect(pl.cogs).toBe(round2(
+    activeSales.flatMap((x) => x.items).reduce((a, i) => a + i.qty * i.avgCost, 0)
+    - returns.flatMap((r) => r.items).reduce((a, i) => a + i.qty * i.avgCost, 0),
+  ));
+  const retNos = (s.salesReturns || []).map((r) => r.returnNo);
+  expect(new Set(retNos).size).toBe(retNos.length);
+  for (const sale of activeSales) {
+    for (const line of returnableLines(s, sale)) {
+      expect(line.returnedQty).toBeLessThanOrEqual(line.soldQty + 0.0001);
+    }
+  }
   expect(pl.expensesTotal).toBe(round2(s.expenses.reduce((a, x) => a + x.amount, 0)));
   const dc = dayClosing(s, D);
-  expect(dc.salesTotal).toBe(round2(activeSales.filter((x) => x.date === D)
-    .reduce((a, x) => a + x.total, 0)));
+  expect(dc.salesTotal).toBe(round2(
+    activeSales.filter((x) => x.date === D).reduce((a, x) => a + x.total, 0)
+    - returns.filter((r) => r.date === D).reduce((a, r) => a + r.total, 0),
+  ));
   const employeeHome = homeSummary(s, D, false);
   expect(employeeHome.netProfitToday).toBeNull();
   expect(employeeHome.receivable).toBeNull();
@@ -109,7 +136,7 @@ describe('random shop simulation', () => {
         const before = JSON.stringify(s);
         const activeProducts = s.products.filter((p) => !p.archived);
         const stocked = activeProducts.filter((p) => p.stock >= 1);
-        const op = Math.floor(rnd() * 18);
+        const op = Math.floor(rnd() * 21);
         try {
           if (op === 0 && activeProducts.length) {
             const p = pick(activeProducts);
@@ -251,6 +278,33 @@ describe('random shop simulation', () => {
                 paymentMode: purchase.paid === 0 ? 'Credit' : purchase.paymentMode === 'Credit' ? 'Cash' : purchase.paymentMode,
                 createdBy: 'owner',
               });
+            }
+          } else if (op === 18) {
+            const active = s.sales.filter((x) => x.status === 'active'
+              && returnableLines(s, x).some((l) => l.remainingQty >= 1));
+            if (active.length) {
+              const sale = pick(active);
+              const line = pick(returnableLines(s, sale).filter((l) => l.remainingQty >= 1));
+              s = addSalesReturn(s, {
+                saleId: sale.id, date: D,
+                items: [{ productId: line.item.productId, rate: line.item.rate, qty: 1 }],
+                settlement: pick(['adjust', 'refund'] as const),
+                refundMode: pick(['Cash', 'UPI'] as const),
+                reason: 'random', createdBy: pick(['owner', 'employee']),
+              }).state;
+            }
+          } else if (op === 19) {
+            const active = activeSalesReturns(s);
+            if (active.length) s = deleteSalesReturn(s, pick(active).id);
+          } else if (op === 20) {
+            const withAdvance = s.customers.filter((c) => customerAdvance(s, c.id) > 0
+              && partyDue(s, 'customer', c.id) > 0);
+            if (withAdvance.length) {
+              const c = pick(withAdvance);
+              s = applyCustomerAdvance(s, c.id,
+                Math.min(customerAdvance(s, c.id), partyDue(s, 'customer', c.id)), D);
+            } else {
+              s = addCategory(s, `Category ${seq % 6}`);
             }
           } else {
             s = addCategory(s, `Category ${seq % 6}`);
